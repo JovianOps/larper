@@ -9,12 +9,18 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
-const API_URL: &str = "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=random&grnnamespace=0&grnlimit=20&prop=extracts%7Cdescription%7Cinfo&exintro=1&explaintext=1&exlimit=max&inprop=url";
+const API: &str = "https://en.wikipedia.org/w/api.php";
+const PAGE_PARAMS: &[(&str, &str)] = &[
+    ("action", "query"), ("format", "json"), ("prop", "extracts|description|info|categories"),
+    ("exintro", "1"), ("explaintext", "1"), ("exlimit", "max"), ("inprop", "url"), ("clshow", "!hidden"), ("cllimit", "max"),
+];
+const RANDOM_PARAMS: &[(&str, &str)] = &[("generator", "random"), ("grnnamespace", "0"), ("grnlimit", "20")];
 // Wikimedia asks API clients to identify themselves with a contact URL; generic agents get throttled harder.
 const USER_AGENT: &str = concat!("larper/", env!("CARGO_PKG_VERSION"), " (https://github.com/jovianops/larper)");
 const MAX_BATCHES: usize = 4;
 const HISTORY_KEY: &str = "history";
 const MODE_KEY: &str = "mode";
+const SOURCE_KEY: &str = "source";
 const HISTORY_KEEP: usize = 50;
 
 /// Rarity is rolled first. Rarer tiers only accept longer articles (more to larp with),
@@ -46,6 +52,18 @@ const ROLES: &[&str] = &[
     "a returning veteran of",
     "a rival of anyone who loves",
 ];
+/// Where articles come from. No categories means random articles from all of Wikipedia.
+struct Source {
+    name: &'static str,
+    categories: &'static [&'static str],
+}
+const SOURCES: &[Source] = &[
+    Source { name: "Anything", categories: &[] },
+    Source { name: "2025–26 memes", categories: &["Category:Internet memes introduced in 2025", "Category:Internet memes introduced in 2026"] },
+];
+/// Recent memes can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+const TRAGEDY_WORDS: &[&str] = &["deaths", "killing", "murder", "shooting", "massacre", "terroris", "attack", "disaster", "accident", "crash", "suicide", "assassinat", "victim", "bombing", "genocide", "warfare", "invasion"];
+
 /// Where the larp happens. Everything except the article and the role depends on it.
 struct Mode {
     name: &'static str,
@@ -194,6 +212,14 @@ fn tier_for(len: usize, rolled: &Rarity) -> Option<&'static Rarity> {
     RARITIES.iter().rev().find(|r| r.min_extract <= rolled.min_extract && r.min_extract <= len)
 }
 
+fn is_tragedy(categories: &[&str]) -> bool {
+    categories.iter().any(|c| {
+        let c = c.to_lowercase().replace("star wars", "");
+        // "war" only as a whole word, so "award" and "Warner" pass.
+        TRAGEDY_WORDS.iter().any(|w| c.contains(w)) || c.split(|x: char| !x.is_alphanumeric()).any(|w| w == "war" || w == "wars")
+    })
+}
+
 struct Candidate {
     title: String,
     desc: String,
@@ -201,25 +227,16 @@ struct Candidate {
     url: String,
 }
 
-fn fetch(agent: &ureq::Agent, mode: &'static Mode, checked: &AtomicUsize) -> Result<Found, String> {
-    let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
-    let mut best: Option<Candidate> = None;
-    let mut rate_limited = 0;
-    let mut batches = 0;
-    'search: while batches < MAX_BATCHES {
+/// One API call. Waits out HTTP 429 a few times before giving up.
+fn call(agent: &ureq::Agent, params: &[(&str, &str)]) -> Result<Value, String> {
+    for _ in 0..4 {
         let resp = agent
-            .get(API_URL)
+            .get(API)
             .header("User-Agent", USER_AGENT)
+            .query_pairs(params.iter().copied())
             .call()
             .map_err(|e| format!("network error: {e}"))?;
         if resp.status().as_u16() == 429 {
-            rate_limited += 1;
-            if rate_limited > 3 {
-                if best.is_some() {
-                    break;
-                }
-                return Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into());
-            }
             let wait = resp
                 .headers()
                 .get("retry-after")
@@ -233,7 +250,43 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, checked: &AtomicUsize) -> Res
         if !resp.status().is_success() {
             return Err(format!("network error: http status {}", resp.status().as_u16()));
         }
-        let v: Value = resp.into_body().read_json().map_err(|e| format!("bad response: {e}"))?;
+        return resp.into_body().read_json().map_err(|e| format!("bad response: {e}"));
+    }
+    Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into())
+}
+
+fn category_titles(agent: &ureq::Agent, categories: &[&str]) -> Result<Vec<String>, String> {
+    let mut titles = Vec::new();
+    for &cat in categories {
+        let params = [("action", "query"), ("format", "json"), ("list", "categorymembers"), ("cmtitle", cat), ("cmnamespace", "0"), ("cmtype", "page"), ("cmlimit", "max")];
+        let v = call(agent, &params)?;
+        titles.extend(v["query"]["categorymembers"].as_array().into_iter().flatten().filter_map(|m| m["title"].as_str().map(String::from)));
+    }
+    Ok(titles)
+}
+
+fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &AtomicUsize) -> Result<Found, String> {
+    let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
+    let recent = !source.categories.is_empty();
+    let mut titles = category_titles(agent, source.categories)?;
+    titles.shuffle(&mut rng());
+    let mut best: Option<Candidate> = None;
+    let mut batches = 0;
+    'search: while batches < MAX_BATCHES {
+        let joined;
+        let mut params = PAGE_PARAMS.to_vec();
+        if recent {
+            let Some(chunk) = titles.chunks(20).nth(batches) else { break };
+            joined = chunk.join("|");
+            params.push(("titles", &joined));
+        } else {
+            params.extend_from_slice(RANDOM_PARAMS);
+        }
+        let v = match call(agent, &params) {
+            Ok(v) => v,
+            Err(_) if best.is_some() => break,
+            Err(e) => return Err(e),
+        };
         batches += 1;
 
         let mut pages: Vec<&Value> = v["query"]["pages"].as_object().map(|m| m.values().collect()).unwrap_or_default();
@@ -243,7 +296,8 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, checked: &AtomicUsize) -> Res
             let s = |k: &str| page[k].as_str().unwrap_or("").to_string();
             let (title, desc) = (s("title"), s("description"));
             let extract = s("extract").split_whitespace().collect::<Vec<_>>().join(" ");
-            if is_junk(&title, &desc, &extract) {
+            let cats: Vec<&str> = page["categories"].as_array().into_iter().flatten().filter_map(|c| c["title"].as_str()).collect();
+            if is_junk(&title, &desc, &extract) || (recent && is_tragedy(&cats)) {
                 continue;
             }
             let len = extract.chars().count();
@@ -257,7 +311,7 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, checked: &AtomicUsize) -> Res
         std::thread::sleep(Duration::from_millis(400));
     }
     // Keep the longest usable article and drop to the tier it qualifies for, instead of failing the roll.
-    let b = best.ok_or_else(|| format!("nothing usable in {batches} batches of random articles. Try again."))?;
+    let b = best.ok_or_else(|| format!("nothing usable in {batches} batches of articles. Try again."))?;
     let rarity = tier_for(b.extract.chars().count(), rolled)
         .ok_or_else(|| format!("rolled {} but every article was too short. Try again.", rolled.name))?;
     let mut r = rng();
@@ -288,6 +342,7 @@ struct App {
     state: State,
     agent: ureq::Agent,
     mode: usize,
+    source: usize,
     checked: Arc<AtomicUsize>,
     history: Vec<(String, &'static str)>,
 }
@@ -313,7 +368,11 @@ impl App {
             .and_then(|s| s.get_string(MODE_KEY))
             .and_then(|m| MODES.iter().position(|x| x.name == m))
             .unwrap_or(0);
-        App { state: State::Idle, agent, mode, checked: Arc::new(AtomicUsize::new(0)), history }
+        let source = storage
+            .and_then(|s| s.get_string(SOURCE_KEY))
+            .and_then(|m| SOURCES.iter().position(|x| x.name == m))
+            .unwrap_or(0);
+        App { state: State::Idle, agent, mode, source, checked: Arc::new(AtomicUsize::new(0)), history }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -322,9 +381,10 @@ impl App {
         self.checked = checked.clone();
         let agent = self.agent.clone();
         let mode = &MODES[self.mode];
+        let source = &SOURCES[self.source];
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(fetch(&agent, mode, &checked));
+            let _ = tx.send(fetch(&agent, mode, source, &checked));
             ctx.request_repaint();
         });
         self.state = State::Searching(rx);
@@ -336,6 +396,7 @@ impl eframe::App for App {
         let lines: Vec<String> = self.history.iter().take(HISTORY_KEEP).map(|(t, r)| format!("{r}\t{t}")).collect();
         storage.set_string(HISTORY_KEY, lines.join("\n"));
         storage.set_string(MODE_KEY, MODES[self.mode].name.to_string());
+        storage.set_string(SOURCE_KEY, SOURCES[self.source].name.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -359,7 +420,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("lar").size(32.0).strong());
                     ui.label(RichText::new("per").size(32.0).strong().color(ACCENT));
                 });
-                ui.label(RichText::new("Pulls random Wikipedia articles and turns one into a larp. No AI.").color(DIM));
+                ui.label(RichText::new("Pulls Wikipedia articles and turns one into a larp. No AI.").color(DIM));
                 ui.add_space(12.0);
 
                 let busy = matches!(self.state, State::Searching(_));
@@ -367,6 +428,12 @@ impl eframe::App for App {
                     ui.label(RichText::new("Larp").color(DIM));
                     for (i, m) in MODES.iter().enumerate() {
                         ui.selectable_value(&mut self.mode, i, m.name);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("From").color(DIM));
+                    for (i, s) in SOURCES.iter().enumerate() {
+                        ui.selectable_value(&mut self.source, i, s.name);
                     }
                 });
                 ui.add_space(6.0);
@@ -515,9 +582,11 @@ mod tests {
     #[ignore]
     fn live_fetch_finds_an_article() {
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let f = fetch(&agent, &MODES[1], &AtomicUsize::new(0)).expect("fetch failed");
-        assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"));
-        assert!(f.rarity.min_extract <= f.rolled.min_extract);
+        for source in SOURCES {
+            let f = fetch(&agent, &MODES[1], source, &AtomicUsize::new(0)).expect(source.name);
+            assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"), "{}", source.name);
+            assert!(f.rarity.min_extract <= f.rolled.min_extract);
+        }
     }
 
     #[test]
@@ -531,6 +600,14 @@ mod tests {
             };
             assert!(f.larp().starts_with(&format!("{} {}", m.verb, ROLES[0])));
         }
+    }
+
+    #[test]
+    fn spots_tragedies_by_category() {
+        assert!(is_tragedy(&["Category:2025 mass shootings in the United States"]));
+        assert!(is_tragedy(&["Category:Internet memes introduced in 2025", "Category:2025 deaths"]));
+        assert!(!is_tragedy(&["Category:Internet memes introduced in 2025", "Category:Viral videos", "Category:Award winners", "Category:Warner Bros. films", "Category:Star Wars concepts"]));
+        assert!(is_tragedy(&["Category:Memes related to the Russo-Ukrainian war"]));
     }
 
     #[test]

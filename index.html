@@ -16,8 +16,8 @@
   button.small { font-size:.8rem; padding:4px 12px; background:transparent; color:var(--dim); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:wait; }
   button:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
-  #modes { display:flex; gap:8px; align-items:center; margin-bottom:12px; color:var(--dim); }
-  #modes button[aria-pressed="true"] { background:var(--accent); color:#1a0e07; border-color:var(--accent); }
+  .toggle { display:flex; gap:8px; align-items:center; margin-bottom:12px; color:var(--dim); }
+  .toggle button[aria-pressed="true"] { background:var(--accent); color:#1a0e07; border-color:var(--accent); }
   #status { color:var(--dim); font-family:ui-monospace,monospace; font-size:.9rem; min-height:1.5em; margin:16px 0 4px; }
   #odds { font-size:.8rem; margin-bottom:16px; display:flex; gap:10px; flex-wrap:wrap; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
@@ -39,8 +39,9 @@
 <body>
 <main>
   <h1>lar<span>per</span></h1>
-  <p class="sub">Pulls random Wikipedia articles and turns one into a larp. No AI.</p>
-  <div id="modes" role="group" aria-label="Where to larp"><span>Larp</span></div>
+  <p class="sub">Pulls Wikipedia articles and turns one into a larp. No AI.</p>
+  <div id="modes" class="toggle" role="group" aria-label="Where to larp"><span>Larp</span></div>
+  <div id="sources" class="toggle" role="group" aria-label="Where articles come from"><span>From</span></div>
   <button id="go">Search for something to larp</button>
   <div id="status" role="status" aria-live="polite"></div>
   <div id="odds"></div>
@@ -49,7 +50,19 @@
 </main>
 <script>
 // Same rules as the desktop app in src/main.rs. Keep the two in step.
-const API_URL = "https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=random&grnnamespace=0&grnlimit=20&prop=extracts%7Cdescription%7Cinfo&exintro=1&explaintext=1&exlimit=max&inprop=url";
+const API = "https://en.wikipedia.org/w/api.php";
+const PAGE_PARAMS = { action:"query", format:"json", origin:"*", prop:"extracts|description|info|categories", exintro:"1", explaintext:"1", exlimit:"max", inprop:"url", clshow:"!hidden", cllimit:"max" };
+const RANDOM_PARAMS = { generator:"random", grnnamespace:"0", grnlimit:"20" };
+const SOURCES = [
+  { name:"Anything", categories:[] },
+  { name:"2025–26 memes", categories:["Category:Internet memes introduced in 2025","Category:Internet memes introduced in 2026"] },
+];
+// Recent memes can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+const TRAGEDY_WORDS = ["deaths","killing","murder","shooting","massacre","terroris","attack","disaster","accident","crash","suicide","assassinat","victim","bombing","genocide","warfare","invasion"];
+const isTragedy = cats => cats.some(c => {
+  c = c.toLowerCase().replace("star wars", "");
+  return TRAGEDY_WORDS.some(w => c.includes(w)) || c.split(/[^\p{L}\p{N}]+/u).some(w => w === "war" || w === "wars");
+});
 const MAX_BATCHES = 4;
 const RARITIES = [
   { name:"Common", weight:50, color:"#b0b0b0", min:250, facts:3, level:"Gentle", stars:1 },
@@ -112,33 +125,58 @@ const isJunk = (title, desc, extract) => !desc || desc.includes("disambiguation"
 
 const tierFor = (len, rolled) => [...RARITIES].reverse().find(r => r.min <= rolled.min && r.min <= len);
 
-async function fetchLarp(mode, onChecked) {
-  const rolled = rollRarity();
-  let best = null, rateLimited = 0, batches = 0, checked = 0;
-  search: while (batches < MAX_BATCHES) {
-    const resp = await fetch(API_URL);
+// One API call. Waits out HTTP 429 a few times before giving up.
+async function call(params) {
+  for (let i = 0; i < 4; i++) {
+    const resp = await fetch(`${API}?${new URLSearchParams(params)}`);
     if (resp.status === 429) {
-      if (++rateLimited > 3) { if (best) break; throw new Error("Wikipedia is rate limiting you. Wait a minute and try again."); }
-      const wait = Math.min(8, Math.max(1, parseInt(resp.headers.get("retry-after")) || 2));
-      await sleep(wait * 1000);
+      await sleep(Math.min(8, Math.max(1, parseInt(resp.headers.get("retry-after")) || 2)) * 1000);
       continue;
     }
     if (!resp.ok) throw new Error(`network error: http status ${resp.status}`);
-    const v = await resp.json();
+    return resp.json();
+  }
+  throw new Error("Wikipedia is rate limiting you. Wait a minute and try again.");
+}
+
+async function categoryTitles(categories) {
+  const titles = [];
+  for (const cmtitle of categories) {
+    const v = await call({ action:"query", format:"json", origin:"*", list:"categorymembers", cmtitle, cmnamespace:"0", cmtype:"page", cmlimit:"max" });
+    titles.push(...(v.query?.categorymembers ?? []).map(m => m.title));
+  }
+  return titles;
+}
+
+async function fetchLarp(mode, source, onChecked) {
+  const rolled = rollRarity();
+  const recent = source.categories.length > 0;
+  const titles = shuffle(await categoryTitles(source.categories));
+  let best = null, batches = 0, checked = 0;
+  search: while (batches < MAX_BATCHES) {
+    let params = { ...PAGE_PARAMS, ...RANDOM_PARAMS };
+    if (recent) {
+      const chunk = titles.slice(batches * 20, batches * 20 + 20);
+      if (!chunk.length) break;
+      params = { ...PAGE_PARAMS, titles: chunk.join("|") };
+    }
+    let v;
+    try { v = await call(params); } catch (e) { if (best) break; throw e; }
     batches++;
     const pages = shuffle(Object.values(v.query?.pages ?? {}));
     onChecked(checked += pages.length);
     for (const p of pages) {
       const title = p.title ?? "", desc = p.description ?? "";
       const extract = (p.extract ?? "").split(/\s+/).filter(Boolean).join(" ");
-      if (isJunk(title, desc, extract)) continue;
+      const cats = (p.categories ?? []).map(c => c.title);
+      if (isJunk(title, desc, extract) || (recent && isTragedy(cats))) continue;
       const len = [...extract].length;
       if (!best || len > best.len) best = { title, desc, extract, len, url: p.fullurl ?? "" };
       if (len >= rolled.min) break search;
     }
     await sleep(400);
   }
-  if (!best) throw new Error(`nothing usable in ${batches} batches of random articles. Try again.`);
+  if (!best) throw new Error(`nothing usable in ${batches} batches of articles. Try again.`);
   const rarity = tierFor(best.len, rolled);
   if (!rarity) throw new Error(`rolled ${rolled.name} but every article was too short. Try again.`);
   return { ...best, rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
@@ -159,20 +197,26 @@ function renderHistory(skip) {
   const earlier = history.slice(skip, skip + 5);
   hist.innerHTML = earlier.length ? "Earlier: " + earlier.map(h => `<b>${esc(h.title)}</b> (${esc(h.rarity)})`).join(", ") : "";
 }
-let mode = 0;
-try { mode = Math.max(0, MODES.findIndex(m => m.name === localStorage.getItem("larper-mode"))); } catch {}
-const modeButtons = MODES.map((m, i) => {
-  const b = document.createElement("button");
-  b.className = "small"; b.textContent = m.name;
-  b.addEventListener("click", () => {
-    mode = i;
-    try { localStorage.setItem("larper-mode", m.name); } catch {}
-    modeButtons.forEach((x, j) => x.setAttribute("aria-pressed", j === mode));
+// A row of buttons where exactly one is pressed; the choice is saved under `key`.
+function toggle(id, items, key) {
+  let chosen = 0;
+  try { chosen = Math.max(0, items.findIndex(x => x.name === localStorage.getItem(key))); } catch {}
+  const buttons = items.map((x, i) => {
+    const b = document.createElement("button");
+    b.className = "small"; b.textContent = x.name;
+    b.addEventListener("click", () => {
+      chosen = i;
+      try { localStorage.setItem(key, x.name); } catch {}
+      buttons.forEach((y, j) => y.setAttribute("aria-pressed", j === chosen));
+    });
+    document.getElementById(id).append(b);
+    return b;
   });
-  document.getElementById("modes").append(b);
-  return b;
-});
-modeButtons.forEach((x, j) => x.setAttribute("aria-pressed", j === mode));
+  buttons.forEach((y, j) => y.setAttribute("aria-pressed", j === chosen));
+  return () => items[chosen];
+}
+const currentMode = toggle("modes", MODES, "larper-mode");
+const currentSource = toggle("sources", SOURCES, "larper-source");
 if (history.length) go.textContent = "Search again";
 renderHistory(0);
 
@@ -199,7 +243,7 @@ async function search() {
   go.disabled = true;
   status.textContent = "searching Wikipedia...";
   try {
-    const f = await fetchLarp(MODES[mode], n => { status.textContent = `searching Wikipedia... checked ${n} random articles`; });
+    const f = await fetchLarp(currentMode(), currentSource(), n => { status.textContent = `searching Wikipedia... checked ${n} articles`; });
     status.textContent = f.rarity === f.rolled
       ? `found one after checking ${f.checked} articles.`
       : `rolled ${f.rolled.name} but the best of ${f.checked} articles was ${f.rarity.name}.`;
