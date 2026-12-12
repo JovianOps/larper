@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Key, RichText};
 use rand::rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use serde_json::Value;
@@ -10,7 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const API_URL: &str = "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=random&grnnamespace=0&grnlimit=20&prop=extracts%7Cdescription%7Cinfo&exintro=1&explaintext=1&exlimit=max&inprop=url";
-const MAX_BATCHES: usize = 6;
+// Wikimedia asks API clients to identify themselves with a contact URL; generic agents get throttled harder.
+const USER_AGENT: &str = concat!("larper/", env!("CARGO_PKG_VERSION"), " (https://github.com/jovianops/larper)");
+const MAX_BATCHES: usize = 4;
+const HISTORY_KEY: &str = "history";
+const HISTORY_KEEP: usize = 50;
 
 /// Rarity is rolled first. Rarer tiers only accept longer articles (more to larp with),
 /// so they cost more searches to find, show more facts, and demand a harder performance.
@@ -41,8 +45,26 @@ const ROLES: &[&str] = &[
     "a returning veteran of",
     "a rival of anyone who loves",
 ];
-const PLACES: &[&str] = &["at a coffee shop", "at a family dinner", "on a long train ride", "at a house party", "in a waiting room", "at a wedding", "on a video call", "in a group chat", "at the gym", "at a library", "while queueing for anything"];
+const PLACES: &[&str] = &["at a coffee shop", "at a family dinner", "on a long train ride", "at a house party", "in a waiting room", "at a hardware store", "at a wedding", "on a video call", "in a group chat", "at the gym", "at a library", "while queueing for anything"];
 const TIMES: &[&str] = &["10 minutes", "30 minutes", "one hour", "a whole afternoon", "one evening", "until someone notices"];
+const DONTS: &[&str] = &[
+    "Never admit you read it on Wikipedia.",
+    "Never say \"I just looked this up\".",
+    "Never check your phone mid-sentence.",
+    "Never correct someone who is more wrong than you.",
+    "Never use the word \"basically\".",
+    "Never break character to laugh at your own fact.",
+];
+const MISHAPS: &[&str] = &[
+    "Someone asks a follow-up question. Answer slowly, then change the subject to weather.",
+    "A real expert shows up. Say you \"prefer not to compare notes\".",
+    "You laugh by accident. Cover it by clearing your throat gravely.",
+    "Someone asks for proof. Say it is in the other coat.",
+    "You forget the details. Pretend you did not hear the question.",
+    "A child sees through you instantly. Offer them a small mint and move on.",
+];
+/// Words that end with a dot without ending the sentence ("St. Louis", "Mr. Smith").
+const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "mt", "ft", "vs", "etc", "inc", "ltd", "co", "no", "gen", "col", "lt", "sgt", "rev", "fr", "approx", "ca", "c"];
 
 const ACCENT: Color32 = Color32::from_rgb(0xff, 0x7a, 0x45);
 const DIM: Color32 = Color32::from_rgb(0x9a, 0x92, 0x85);
@@ -55,50 +77,108 @@ struct Found {
     role: &'static str,
     place: &'static str,
     rarity: &'static Rarity,
+    rolled: &'static Rarity,
     time: &'static str,
+    dont: &'static str,
+    mishap: &'static str,
+}
+
+impl Found {
+    fn larp(&self) -> String {
+        format!("Be {} {} {}, for {}. Commit at {} intensity.", self.role, self.title, self.place, self.time, self.rarity.level.to_lowercase())
+    }
+
+    fn as_text(&self) -> String {
+        let facts: String = self.facts.iter().map(|s| format!("- {s}\n")).collect();
+        format!(
+            "[{}] {} ({})\n\n{}\n\nCheat sheet:\n{facts}\nDon't: {}\nIf it goes wrong: {}\n\n{}\n",
+            self.rarity.name, self.title, self.desc, self.larp(), self.dont, self.mishap, self.url
+        )
+    }
 }
 
 fn first_sentences(text: &str, n: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        cur.push(c);
-        let end = c == '.' && chars.get(i + 1).is_some_and(|x| x.is_whitespace())
-            && chars.get(i + 2).is_some_and(|x| x.is_uppercase())
-            && cur.trim().chars().rev().nth(1).is_some_and(|p| p.is_lowercase() || p.is_ascii_digit() || p == ')');
-        if end {
-            out.push(cur.trim().to_string());
-            cur.clear();
-            if out.len() == n {
-                return out;
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !matches!(c, '.' | '!' | '?') {
+            continue;
+        }
+        // A closing quote or bracket can follow the terminator: `He said "Go." Then`.
+        let mut j = i + 1;
+        while chars.get(j).is_some_and(|x| matches!(x, '"' | '\'' | '”' | '’' | ')')) {
+            j += 1;
+        }
+        let next_starts_sentence = chars.get(j).is_some_and(|x| x.is_whitespace())
+            && chars.get(j + 1).is_some_and(|&x| x.is_uppercase() || matches!(x, '"' | '“' | '('));
+        if !next_starts_sentence {
+            continue;
+        }
+        if c == '.' {
+            let mut word: Vec<char> = chars[start..i].iter().rev().take_while(|x| !x.is_whitespace()).copied().collect();
+            word.reverse();
+            let word: String = word.into_iter().skip_while(|x| !x.is_alphanumeric()).collect();
+            let initial = word.chars().count() == 1 && word.chars().all(char::is_uppercase);
+            if word.contains('.') || initial || ABBREVIATIONS.contains(&word.to_lowercase().as_str()) {
+                continue;
             }
         }
+        out.push(chars[start..j].iter().collect::<String>().trim().to_string());
+        start = j;
+        if out.len() == n {
+            return out;
+        }
     }
-    if !cur.trim().is_empty() && out.len() < n {
-        out.push(cur.trim().to_string());
+    let rest: String = chars[start..].iter().collect();
+    if !rest.trim().is_empty() && out.len() < n {
+        out.push(rest.trim().to_string());
     }
     out
 }
 
-fn fetch(checked: &AtomicUsize) -> Result<Found, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let rarity = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
+/// Pages nobody can larp: disambiguations, lists, and pages without a short description.
+fn is_junk(title: &str, desc: &str, extract: &str) -> bool {
+    let head: String = extract.chars().take(150).collect();
+    desc.is_empty()
+        || desc.contains("disambiguation")
+        || desc.contains("same term")
+        || desc.starts_with("Wikimedia list")
+        || head.contains("may refer to")
+        || title.starts_with("List of")
+        || title.starts_with("Lists of")
+}
+
+/// The best tier an article of `len` characters qualifies for, never above the rolled one.
+fn tier_for(len: usize, rolled: &Rarity) -> Option<&'static Rarity> {
+    RARITIES.iter().rev().find(|r| r.min_extract <= rolled.min_extract && r.min_extract <= len)
+}
+
+struct Candidate {
+    title: String,
+    desc: String,
+    extract: String,
+    url: String,
+}
+
+fn fetch(agent: &ureq::Agent, checked: &AtomicUsize) -> Result<Found, String> {
+    let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
+    let mut best: Option<Candidate> = None;
     let mut rate_limited = 0;
     let mut batches = 0;
-    while batches < MAX_BATCHES {
+    'search: while batches < MAX_BATCHES {
         let resp = agent
             .get(API_URL)
-            .header("User-Agent", "larper/0.1")
+            .header("User-Agent", USER_AGENT)
             .call()
             .map_err(|e| format!("network error: {e}"))?;
         if resp.status().as_u16() == 429 {
             rate_limited += 1;
             if rate_limited > 3 {
+                if best.is_some() {
+                    break;
+                }
                 return Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into());
             }
             let wait = resp
@@ -124,29 +204,37 @@ fn fetch(checked: &AtomicUsize) -> Result<Found, String> {
             let s = |k: &str| page[k].as_str().unwrap_or("").to_string();
             let (title, desc) = (s("title"), s("description"));
             let extract = s("extract").split_whitespace().collect::<Vec<_>>().join(" ");
-            let junk = desc.is_empty()
-                || desc.contains("disambiguation")
-                || extract.chars().count() < rarity.min_extract
-                || title.starts_with("List of")
-                || title.starts_with("Lists of");
-            if junk {
+            if is_junk(&title, &desc, &extract) {
                 continue;
             }
-            let mut r = rng();
-            return Ok(Found {
-                title,
-                desc,
-                facts: first_sentences(&extract, rarity.facts),
-                url: s("fullurl"),
-                role: ROLES.choose(&mut r).unwrap(),
-                place: PLACES.choose(&mut r).unwrap(),
-                rarity,
-                time: TIMES.choose(&mut r).unwrap(),
-            });
+            let len = extract.chars().count();
+            if best.as_ref().is_none_or(|b| len > b.extract.chars().count()) {
+                best = Some(Candidate { title, desc, extract, url: s("fullurl") });
+            }
+            if len >= rolled.min_extract {
+                break 'search;
+            }
         }
         std::thread::sleep(Duration::from_millis(400));
     }
-    Err(format!("rolled {} but nothing matched in {MAX_BATCHES} batches. Try again.", rarity.name))
+    // Keep the longest usable article and drop to the tier it qualifies for, instead of failing the roll.
+    let b = best.ok_or_else(|| format!("nothing usable in {batches} batches of random articles. Try again."))?;
+    let rarity = tier_for(b.extract.chars().count(), rolled)
+        .ok_or_else(|| format!("rolled {} but every article was too short. Try again.", rolled.name))?;
+    let mut r = rng();
+    Ok(Found {
+        facts: first_sentences(&b.extract, rarity.facts),
+        title: b.title,
+        desc: b.desc,
+        url: b.url,
+        role: ROLES.choose(&mut r).unwrap(),
+        place: PLACES.choose(&mut r).unwrap(),
+        rarity,
+        rolled,
+        time: TIMES.choose(&mut r).unwrap(),
+        dont: DONTS.choose(&mut r).unwrap(),
+        mishap: MISHAPS.choose(&mut r).unwrap(),
+    })
 }
 
 enum State {
@@ -158,18 +246,39 @@ enum State {
 
 struct App {
     state: State,
+    agent: ureq::Agent,
     checked: Arc<AtomicUsize>,
     history: Vec<(String, &'static str)>,
 }
 
 impl App {
+    fn new(storage: Option<&dyn eframe::Storage>) -> Self {
+        let history = storage
+            .and_then(|s| s.get_string(HISTORY_KEY))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (rarity, title) = line.split_once('\t')?;
+                let r = RARITIES.iter().find(|r| r.name == rarity)?;
+                Some((title.to_string(), r.name))
+            })
+            .collect();
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        App { state: State::Idle, agent, checked: Arc::new(AtomicUsize::new(0)), history }
+    }
+
     fn start(&mut self, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let checked = Arc::new(AtomicUsize::new(0));
         self.checked = checked.clone();
+        let agent = self.agent.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(fetch(&checked));
+            let _ = tx.send(fetch(&agent, &checked));
             ctx.request_repaint();
         });
         self.state = State::Searching(rx);
@@ -177,6 +286,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let lines: Vec<String> = self.history.iter().take(HISTORY_KEEP).map(|(t, r)| format!("{r}\t{t}")).collect();
+        storage.set_string(HISTORY_KEY, lines.join("\n"));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if let State::Searching(rx) = &self.state {
             match rx.try_recv() {
@@ -204,13 +318,20 @@ impl eframe::App for App {
                 let busy = matches!(self.state, State::Searching(_));
                 let label = if self.history.is_empty() { "Search for something to larp" } else { "Search again" };
                 let btn = egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(0.0, 36.0));
-                if ui.add_enabled(!busy, btn).clicked() {
+                let clicked = ui.add_enabled(!busy, btn).on_hover_text("Space or Enter").clicked();
+                let key = !busy && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+                // One start per frame, even when Space both clicks the focused button and fires the shortcut.
+                if clicked || key {
                     let ctx = ui.ctx().clone();
                     self.start(&ctx);
                 }
+                let checked = self.checked.load(Ordering::Relaxed);
                 let status = match &self.state {
-                    State::Searching(_) => format!("searching Wikipedia... checked {} random articles", self.checked.load(Ordering::Relaxed)),
-                    State::Done(_) => format!("found one after checking {} articles.", self.checked.load(Ordering::Relaxed)),
+                    State::Searching(_) => format!("searching Wikipedia... checked {checked} random articles"),
+                    State::Done(f) if !std::ptr::eq(f.rarity, f.rolled) => {
+                        format!("rolled {} but the best of {checked} articles was {}.", f.rolled.name, f.rarity.name)
+                    }
+                    State::Done(_) => format!("found one after checking {checked} articles."),
                     State::Failed(e) => e.clone(),
                     State::Idle => String::new(),
                 };
@@ -223,30 +344,43 @@ impl eframe::App for App {
                 });
                 ui.add_space(8.0);
 
+                let mut shown = 0;
                 if let State::Done(f) = &self.state {
+                    shown = 1;
                     egui::Frame::group(ui.style()).inner_margin(16.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(format!("◆ {}", f.rarity.name.to_uppercase())).strong().color(f.rarity.color));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("◆ {}", f.rarity.name.to_uppercase())).strong().color(f.rarity.color));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(f.as_text());
+                                }
+                            });
+                        });
                         ui.heading(&f.title);
                         ui.label(RichText::new(&f.desc).strong().color(ACCENT));
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("{}  ·  {} {}{}  ·  {}", f.place, f.rarity.level, "●".repeat(f.rarity.stars), "○".repeat(5 - f.rarity.stars), f.time)).color(DIM));
                         section(ui, "Your larp");
-                        ui.label(format!("Be {} {} {}, for {}. Commit at {} intensity.", f.role, f.title, f.place, f.time, f.rarity.level.to_lowercase()));
+                        ui.label(f.larp());
                         section(ui, "Cheat sheet (from the article)");
                         for s in &f.facts {
                             ui.label(format!("•  {s}"));
                         }
+                        section(ui, "Don't");
+                        ui.label(f.dont);
+                        section(ui, "If it goes wrong");
+                        ui.label(f.mishap);
                         if !f.url.is_empty() {
                             section(ui, "Read more");
                             ui.hyperlink(&f.url);
                         }
                     });
-                    if self.history.len() > 1 {
-                        ui.add_space(12.0);
-                        let earlier = self.history[1..].iter().take(5).map(|(t, r)| format!("{t} ({r})")).collect::<Vec<_>>().join(", ");
-                        ui.label(RichText::new(format!("Earlier: {earlier}")).color(DIM));
-                    }
+                }
+                if self.history.len() > shown {
+                    ui.add_space(12.0);
+                    let earlier = self.history[shown..].iter().take(5).map(|(t, r)| format!("{t} ({r})")).collect::<Vec<_>>().join(", ");
+                    ui.label(RichText::new(format!("Earlier: {earlier}")).color(DIM));
                 }
             });
         });
@@ -258,13 +392,86 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title.to_uppercase()).small().color(DIM));
 }
 
+/// Window icon: an accent-colored disc, drawn here so there is no image file to ship.
+fn icon() -> egui::IconData {
+    const S: usize = 64;
+    let mut rgba = Vec::with_capacity(S * S * 4);
+    for y in 0..S {
+        for x in 0..S {
+            let (dx, dy) = (x as f32 - 31.5, y as f32 - 31.5);
+            let px: [u8; 4] = if dx * dx + dy * dy <= 30.0 * 30.0 { [0xff, 0x7a, 0x45, 0xff] } else { [0; 4] };
+            rgba.extend_from_slice(&px);
+        }
+    }
+    egui::IconData { rgba, width: S as u32, height: S as u32 }
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([620.0, 720.0]).with_title("Larper"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([620.0, 720.0]).with_title("Larper").with_icon(icon()),
         ..Default::default()
     };
     eframe::run_native("Larper", opts, Box::new(|cc| {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Ok(Box::new(App { state: State::Idle, checked: Arc::new(AtomicUsize::new(0)), history: Vec::new() }))
+        Ok(Box::new(App::new(cc.storage)))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_plain_sentences_and_stops_at_n() {
+        let s = first_sentences("One is here. Two is here. Three is here.", 2);
+        assert_eq!(s, ["One is here.", "Two is here."]);
+    }
+
+    #[test]
+    fn keeps_abbreviations_and_initials_together() {
+        let text = "Mr. Smith moved to St. Louis in 1990. He joined the U.S. Army. J. R. R. Tolkien liked him.";
+        assert_eq!(
+            first_sentences(text, 5),
+            ["Mr. Smith moved to St. Louis in 1990.", "He joined the U.S. Army.", "J. R. R. Tolkien liked him."]
+        );
+    }
+
+    #[test]
+    fn splits_on_question_exclamation_and_quotes() {
+        let s = first_sentences("Why not? Because! He said \"Go.\" Then left.", 5);
+        assert_eq!(s, ["Why not?", "Because!", "He said \"Go.\"", "Then left."]);
+    }
+
+    #[test]
+    fn returns_text_without_terminator() {
+        assert_eq!(first_sentences("no end here", 3), ["no end here"]);
+    }
+
+    #[test]
+    fn tier_never_exceeds_roll_and_drops_to_fit() {
+        let legendary = &RARITIES[4];
+        assert_eq!(tier_for(1200, legendary).unwrap().name, "Legendary");
+        assert_eq!(tier_for(600, legendary).unwrap().name, "Rare");
+        assert_eq!(tier_for(1200, &RARITIES[0]).unwrap().name, "Common");
+        assert!(tier_for(100, legendary).is_none());
+    }
+
+    /// Hits the real Wikipedia API: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_fetch_finds_an_article() {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let f = fetch(&agent, &AtomicUsize::new(0)).expect("fetch failed");
+        assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"));
+        assert!(f.rarity.min_extract <= f.rolled.min_extract);
+    }
+
+    #[test]
+    fn rejects_disambiguation_and_lists() {
+        assert!(is_junk("Mercury", "Topics referred to by the same term", "Mercury may refer to: a planet"));
+        assert!(is_junk("Foo", "a thing", "Foo may refer to: bar"));
+        assert!(is_junk("List of cheeses", "Wikimedia list article", "x"));
+        assert!(is_junk("Foo", "", "x"));
+        assert!(!is_junk("Brie", "French cheese", "Brie is a soft cheese."));
+    }
 }

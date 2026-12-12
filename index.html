@@ -13,11 +13,15 @@
   h1 span { color:var(--accent); }
   .sub { color:var(--dim); margin:4px 0 24px; }
   button { font:inherit; font-weight:600; background:var(--accent); color:#1a0e07; border:0; border-radius:8px; padding:12px 22px; cursor:pointer; }
+  button.small { font-size:.8rem; padding:4px 12px; background:transparent; color:var(--dim); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:wait; }
   button:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
-  #status { color:var(--dim); font-family:ui-monospace,monospace; font-size:.9rem; min-height:1.5em; margin:16px 0; }
+  #status { color:var(--dim); font-family:ui-monospace,monospace; font-size:.9rem; min-height:1.5em; margin:16px 0 4px; }
+  #odds { font-size:.8rem; margin-bottom:16px; display:flex; gap:10px; flex-wrap:wrap; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
-  .card h2 { margin:0 0 4px; font-size:1.6rem; }
+  .top { display:flex; justify-content:space-between; align-items:center; }
+  .tier { font-weight:700; letter-spacing:.05em; }
+  .card h2 { margin:4px 0; font-size:1.6rem; }
   .tag { color:var(--accent); font-weight:600; margin:0 0 16px; }
   .meta { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
   .meta span { border:1px solid var(--line); border-radius:99px; padding:2px 12px; font-size:.85rem; color:var(--dim); }
@@ -25,160 +29,173 @@
   p { margin:0; }
   ul { margin:0; padding-left:20px; }
   li { margin:2px 0; }
-  .say li { font-style:italic; }
+  a { color:var(--accent); }
   #history { margin-top:24px; color:var(--dim); font-size:.9rem; }
-  #history b { color:var(--ink); }
+  #history b { color:var(--ink); font-weight:500; }
 </style>
 </head>
 <body>
 <main>
   <h1>lar<span>per</span></h1>
-  <p class="sub">Searches for something to larp. No AI. Just dice.</p>
+  <p class="sub">Pulls random Wikipedia articles and turns one into a larp. No AI.</p>
   <button id="go">Search for something to larp</button>
   <div id="status" role="status" aria-live="polite"></div>
+  <div id="odds"></div>
   <div id="out"></div>
   <div id="history"></div>
 </main>
 <script>
-// Each entry is hand-written. Randomness: which entry, plus rolled setting, level, duration, and mishap.
-const LARPS = [
-  { name:"Lighthouse keeper", tag:"One light. Zero visitors. Total authority.",
-    look:"Heavy wool sweater, tarnished brass key on a cord, permanent squint.",
-    say:["The fog's thick tonight. Nobody's coming in.","I don't sleep. The lamp sleeps for me.","You can tell the weather by the sound of the gulls."],
-    do:["Check the horizon before answering any question.","Refuse all tea except from one specific chipped mug.","Be mildly offended by GPS."],
-    dont:["Never admit you are afraid of boats."], base:"Born on the rock, never left. Father kept the light before you." },
-  { name:"Retired jazz bassist", tag:"Played with everyone. Remembers nobody's name.",
-    look:"Corduroy blazer, one ring too many, fingers that tap along to silence.",
-    say:["You're a little ahead of the beat, friend.","That was in '78. Or '81. There was a rainstorm.","The bass doesn't lead. The bass decides."],
-    do:["Tap a slow 4/4 on every table.","Nod at music nobody else can hear.","Describe food in terms of tempo."],
-    dont:["Never name the band. Just say 'a few cats from Chicago'."], base:"Forty years of smoky rooms and one famous night nobody can verify." },
-  { name:"Medieval cartographer", tag:"The map is right. The land is wrong.",
-    look:"Ink-stained fingers, a squint, a rolled paper tube under one arm.",
-    say:["Here be dragons. Also a tax office.","I do not draw what is there. I draw what is true.","Hold still. You are now a landmark."],
-    do:["Measure distances by pacing them out loud.","Sketch strangers' faces as coastlines.","Complain about the quality of vellum."],
-    dont:["Never use the phrase 'Google Maps'."], base:"Apprenticed to a monk who lied about the location of a lake." },
-  { name:"Deep-sea welder", tag:"Saturation diver. Calm. Slightly underwater in spirit.",
-    look:"Thermal layers, watch with a depth gauge, chapped lips.",
-    say:["Pressure's just a hug that never ends.","We breathe helium. Hence the voice. Hence all of this.","Twenty-eight days in a can. You get quiet."],
-    do:["Speak in a short, flat, unbothered tone.","Treat all open water with respect, not fear.","Mention decompression at least once."],
-    dont:["Never say you 'like swimming'. That is not the same thing."], base:"Welded pipeline joints at 200 meters. Now afraid of nothing except bathtubs." },
-  { name:"Competitive cheese judge", tag:"Nose of gold. Heart of rind.",
-    look:"White lab coat, tiny spoon, a look of grave composure.",
-    say:["Notes of hay. Regret. Faint barnyard.","This is a 91. I've seen a 97 once. I still dream of it.","Never trust a cheese that arrives early."],
-    do:["Sniff everything before touching it.","Score ordinary objects out of 100.","Pause before every verdict."],
-    dont:["Never call anything 'just cheese'."], base:"Third-generation judge. Your grandmother's brie was a 54. You were told 80." },
-  { name:"Space station plumber", tag:"Liquid in zero-G is a lifestyle.",
-    look:"Utility jumpsuit, velcro everywhere, a wrench on a tether.",
-    say:["Everything floats. Everything leaks. Both are your problem.","Don't ask what's in that pipe. Ask where it's going.","We have a saying: nothing flows uphill. Until it does."],
-    do:["Keep one hand on a surface at all times.","Check the seams of every object.","Hold your coffee like it might escape."],
-    dont:["Never say 'at least it's not a toilet'. It always is."], base:"Contract worker, lowest bidder, forty-one patched leaks and counting." },
-  { name:"Night-shift railway signalman", tag:"A station nobody uses. A schedule nobody keeps.",
-    look:"Reflective vest, lantern, a ledger tied with string.",
-    say:["The 3:12 is late. It is always late. I log it anyway.","I wave at every train. Someone has to.","Rails hum before the train. Hear that?"],
-    do:["Log everything in a ledger.","Check a pocket watch every few minutes.","Wave at distant things."],
-    dont:["Never confirm the station is closed."], base:"Replaced your predecessor, who vanished after wearing out the same lantern." },
-  { name:"Rival mushroom forager", tag:"Won't say where. Will say who's wrong.",
-    look:"Wicker basket, small knife, an earthy sense of grudge.",
-    say:["That's a false chanterelle. Put it down. Slowly.","I'd tell you the spot, but I'd have to disappear you.","Moss grows on the north side. Except where it lies."],
-    do:["Look at the ground while talking to people.","Speak vaguely about a 'secret ridge'.","Sniff things and make a judgment face."],
-    dont:["Never eat anything in public to prove a point."], base:"Feud with a man named Gerald over a birch grove. You will not elaborate." },
-  { name:"Antarctic weather observer", tag:"Counting snow since February.",
-    look:"Oversized parka, goggles pushed up, frostbitten pride.",
-    say:["Minus forty. Pleasant, really.","Light comes back in October. Everyone gets strange before then.","The wind has opinions. I log them."],
-    do:["Report the temperature unprompted.","Take long pauses to stare at windows.","Hold a mug with both hands."],
-    dont:["Never complain about the cold. It's a colleague."], base:"Wintered over four times. The fifth is under negotiation." },
-  { name:"Opera understudy", tag:"Knows every part. Has sung none.",
-    look:"Scarf in every season, sheet music in the bag, tragic posture.",
-    say:["I could have done it better. Not that I'd say so.","Tonight she has a cold. Tonight, perhaps, tonight.","One does not 'warm up'. One is perpetually warm."],
-    do:["Hum scales under your breath.","React to minor events with great drama.","Keep a throat lozenge in hand."],
-    dont:["Never congratulate the lead. Merely nod, with pain."], base:"Eleven years in the wings. The lead has never once been sick." },
-  { name:"Clock tower mechanic", tag:"Eleven minutes fast, on purpose.",
-    look:"Leather apron, magnifying lens on a cord, oily thumbs.",
-    say:["It isn't wrong. It's decided.","Every gear remembers a mistake.","Listen. That's the sound of a town agreeing on time."],
-    do:["Check every clock in the room.","Tilt your head at ticking sounds.","Offer to oil something."],
-    dont:["Never say what time it really is."], base:"Inherited the tower and a secret about the 4 o'clock chime." },
-  { name:"Competitive sandcastle architect", tag:"Tides are a deadline.",
-    look:"Sunburned neck, tiny trowels, a surveyor's squint.",
-    say:["Moisture ratio is everything. Everything.","That turret has a structural flaw. I can feel it.","The sea always wins. We just make it work for it."],
-    do:["Evaluate every surface's load-bearing potential.","Mist things from a small spray bottle.","Mourn passing waves."],
-    dont:["Never say 'it's just sand'."], base:"Regional champion, 2019. A disputed moat cost you the nationals." },
-  { name:"Long-haul lorry poet", tag:"Ten thousand miles, one notebook.",
-    look:"Flannel, thermos, a pen behind the ear, road-dust patience.",
-    say:["The motorway's just a sentence with no verb.","Services at 3am. Now that's a genre.","I rhyme 'diesel' with nothing. On purpose."],
-    do:["Jot lines on napkins.","Describe distances in hours, never miles.","Nod at passing trucks."],
-    dont:["Never read a poem aloud unless asked twice."], base:"Eight collections, all self-published, all sold from the cab." },
-  { name:"Monastery beekeeper", tag:"The bees know the schedule better than the abbot.",
-    look:"Plain robe, veil hat tucked in a belt, calm hands.",
-    say:["They hum in B-flat before rain.","Never rush a bee. They'll respect you for it.","Honey is just patience that learned to stay."],
-    do:["Move slowly at all times.","Ignore any buzzing sound completely.","Offer people honey with ceremony."],
-    dont:["Never swat anything. Ever."], base:"Joined at nineteen to escape something. The bees asked no questions." },
-  { name:"Subway announcer", tag:"The voice you've heard ten thousand times.",
-    look:"Crisp shirt, lanyard, a voice unnaturally smooth.",
-    say:["Please stand clear of the closing doors.","This train is now approaching a feeling.","We are experiencing a slight delay. We are always experiencing a slight delay."],
-    do:["Announce small transitions, like standing up.","Use a flat, soothing tone for every statement.","Hold the vowels slightly long."],
-    dont:["Never raise your voice. The voice doesn't."], base:"Recorded forty seconds of audio in 2004. It has outlived two mayors." },
-  { name:"Dog-show handler", tag:"The dog is ready. Are you ready?",
-    look:"Blazer with treat-pocket, sensible shoes, a dignified jog.",
-    say:["Look at the topline. The topline is everything.","Gaiting is a conversation, not a march.","He's a show dog. He knows. He knows."],
-    do:["Evaluate strangers' posture.","Jog in a perfect circle when excited.","Pat your pocket as if checking for treats."],
-    dont:["Never refer to the dog as 'a dog'."], base:"Twice runner-up at the regional. The winner's dog had better knees." },
+// Same rules as the desktop app in src/main.rs. Keep the two in step.
+const API_URL = "https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=random&grnnamespace=0&grnlimit=20&prop=extracts%7Cdescription%7Cinfo&exintro=1&explaintext=1&exlimit=max&inprop=url";
+const MAX_BATCHES = 4;
+const RARITIES = [
+  { name:"Common", weight:50, color:"#b0b0b0", min:250, facts:3, level:"Gentle", stars:1 },
+  { name:"Uncommon", weight:28, color:"#4cc26a", min:400, facts:4, level:"Casual", stars:2 },
+  { name:"Rare", weight:14, color:"#4a9eff", min:550, facts:5, level:"Committed", stars:3 },
+  { name:"Epic", weight:6, color:"#b06aff", min:750, facts:6, level:"Method actor", stars:4 },
+  { name:"Legendary", weight:2, color:"#ffb020", min:1000, facts:8, level:"Unhinged", stars:5 },
 ];
-
+const ROLES = ["a lifelong expert on","an obsessive amateur historian of","a tour guide for","a skeptic who has spent years debunking","someone who claims a personal connection to","a fan who has read everything about","a returning veteran of","a rival of anyone who loves"];
 const PLACES = ["at a coffee shop","at a family dinner","on a long train ride","at a house party","in a waiting room","at a hardware store","at a wedding","on a video call","in a group chat","at the gym","at a library","while queueing for anything"];
-const LEVELS = [["Gentle",1],["Casual",2],["Committed",3],["Method actor",4],["Unhinged",5]];
 const TIMES = ["10 minutes","30 minutes","one hour","a whole afternoon","one evening","until someone notices"];
-const MISHAPS = ["Someone asks a follow-up question. Answer slowly, then change the subject to weather.","A real expert shows up. Say you 'prefer not to compare notes'.","You laugh by accident. Cover it by clearing your throat gravely.","Someone asks for proof. Say it is in the other coat.","You forget the backstory. Pretend you did not hear the question.","A child sees through you instantly. Offer them a small mint and move on."];
-const SEARCH_LINES = ["scanning the vibes...","rolling the dice...","shaking the bag of occupations...","checking if anyone has done this...","consulting the wheel...","looking under the couch cushions...","pulling a card from the deck...","asking the void politely..."];
+const DONTS = ["Never admit you read it on Wikipedia.","Never say \"I just looked this up\".","Never check your phone mid-sentence.","Never correct someone who is more wrong than you.","Never use the word \"basically\".","Never break character to laugh at your own fact."];
+const MISHAPS = ["Someone asks a follow-up question. Answer slowly, then change the subject to weather.","A real expert shows up. Say you \"prefer not to compare notes\".","You laugh by accident. Cover it by clearing your throat gravely.","Someone asks for proof. Say it is in the other coat.","You forget the details. Pretend you did not hear the question.","A child sees through you instantly. Offer them a small mint and move on."];
+const ABBREVIATIONS = new Set(["mr","mrs","ms","dr","st","jr","sr","prof","mt","ft","vs","etc","inc","ltd","co","no","gen","col","lt","sgt","rev","fr","approx","ca","c"]);
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
-const pickN = (a, n) => [...a].sort(() => Math.random() - .5).slice(0, n);
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const li = a => a.map(x => `<li>${esc(x)}</li>`).join("");
+
+function rollRarity() {
+  let n = Math.random() * RARITIES.reduce((s, r) => s + r.weight, 0);
+  for (const r of RARITIES) { if ((n -= r.weight) < 0) return r; }
+  return RARITIES[0];
+}
+
+function firstSentences(text, n) {
+  const ch = [...text], out = [];
+  let start = 0;
+  for (let i = 0; i < ch.length; i++) {
+    const c = ch[i];
+    if (!".!?".includes(c)) continue;
+    let j = i + 1;
+    while (j < ch.length && "\"')”’".includes(ch[j])) j++;
+    if (!(/\s/.test(ch[j] ?? "x") && ch[j + 1] && (/\p{Lu}/u.test(ch[j + 1]) || "\"“(".includes(ch[j + 1])))) continue;
+    if (c === ".") {
+      const word = ch.slice(start, i).join("").split(/\s/).pop().replace(/^[^\p{L}\p{N}]+/u, "");
+      if (word.includes(".") || /^\p{Lu}$/u.test(word) || ABBREVIATIONS.has(word.toLowerCase())) continue;
+    }
+    out.push(ch.slice(start, j).join("").trim());
+    start = j;
+    if (out.length === n) return out;
+  }
+  const rest = ch.slice(start).join("").trim();
+  if (rest && out.length < n) out.push(rest);
+  return out;
+}
+
+const isJunk = (title, desc, extract) => !desc || desc.includes("disambiguation") || desc.includes("same term")
+  || desc.startsWith("Wikimedia list") || extract.slice(0, 150).includes("may refer to")
+  || title.startsWith("List of") || title.startsWith("Lists of");
+
+const tierFor = (len, rolled) => [...RARITIES].reverse().find(r => r.min <= rolled.min && r.min <= len);
+
+async function fetchLarp(onChecked) {
+  const rolled = rollRarity();
+  let best = null, rateLimited = 0, batches = 0, checked = 0;
+  search: while (batches < MAX_BATCHES) {
+    const resp = await fetch(API_URL);
+    if (resp.status === 429) {
+      if (++rateLimited > 3) { if (best) break; throw new Error("Wikipedia is rate limiting you. Wait a minute and try again."); }
+      const wait = Math.min(8, Math.max(1, parseInt(resp.headers.get("retry-after")) || 2));
+      await sleep(wait * 1000);
+      continue;
+    }
+    if (!resp.ok) throw new Error(`network error: http status ${resp.status}`);
+    const v = await resp.json();
+    batches++;
+    const pages = shuffle(Object.values(v.query?.pages ?? {}));
+    onChecked(checked += pages.length);
+    for (const p of pages) {
+      const title = p.title ?? "", desc = p.description ?? "";
+      const extract = (p.extract ?? "").split(/\s+/).filter(Boolean).join(" ");
+      if (isJunk(title, desc, extract)) continue;
+      const len = [...extract].length;
+      if (!best || len > best.len) best = { title, desc, extract, len, url: p.fullurl ?? "" };
+      if (len >= rolled.min) break search;
+    }
+    await sleep(400);
+  }
+  if (!best) throw new Error(`nothing usable in ${batches} batches of random articles. Try again.`);
+  const rarity = tierFor(best.len, rolled);
+  if (!rarity) throw new Error(`rolled ${rolled.name} but every article was too short. Try again.`);
+  return { ...best, rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
+           role: pick(ROLES), place: pick(PLACES), time: pick(TIMES), dont: pick(DONTS), mishap: pick(MISHAPS) };
+}
+
+const larpLine = f => `Be ${f.role} ${f.title} ${f.place}, for ${f.time}. Commit at ${f.rarity.level.toLowerCase()} intensity.`;
+const asText = f => `[${f.rarity.name}] ${f.title} (${f.desc})\n\n${larpLine(f)}\n\nCheat sheet:\n${f.facts.map(s => `- ${s}`).join("\n")}\n\nDon't: ${f.dont}\nIf it goes wrong: ${f.mishap}\n\n${f.url}\n`;
 
 const go = document.getElementById("go"), out = document.getElementById("out"),
       status = document.getElementById("status"), hist = document.getElementById("history");
-const history = [];
-let last = null;
+const total = RARITIES.reduce((s, r) => s + r.weight, 0);
+document.getElementById("odds").innerHTML = RARITIES.map(r => `<span style="color:${r.color}">${r.name} ${Math.floor(r.weight * 100 / total)}%</span>`).join("");
 
-function roll() {
-  let l;
-  do { l = pick(LARPS); } while (l === last && LARPS.length > 1);
-  last = l;
-  const [level, stars] = pick(LEVELS);
-  return { l, place: pick(PLACES), level, stars, time: pick(TIMES), mishap: pick(MISHAPS),
-           say: pickN(l.say, 2), do: pickN(l.do, 2) };
+let history = [];
+try { history = JSON.parse(localStorage.getItem("larper-history")) ?? []; } catch {}
+function renderHistory(skip) {
+  const earlier = history.slice(skip, skip + 5);
+  hist.innerHTML = earlier.length ? "Earlier: " + earlier.map(h => `<b>${esc(h.title)}</b> (${esc(h.rarity)})`).join(", ") : "";
 }
+if (history.length) go.textContent = "Search again";
+renderHistory(0);
 
-function render(r) {
-  const l = r.l;
+function render(f) {
+  const r = f.rarity;
   out.innerHTML = `<article class="card">
-    <h2>${esc(l.name)}</h2>
-    <p class="tag">${esc(l.tag)}</p>
-    <div class="meta"><span>${esc(r.place)}</span><span>${esc(r.level)} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(r.time)}</span></div>
-    <h3>Summary</h3>
-    <p>Tonight you are a <b>${esc(l.name.toLowerCase())}</b>, ${esc(r.place)}, for ${esc(r.time)}. ${esc(l.base)} Commit at <b>${esc(r.level.toLowerCase())}</b> intensity.</p>
-    <h3>Look</h3><p>${esc(l.look)}</p>
-    <h3>Say</h3><ul class="say">${li(r.say)}</ul>
-    <h3>Do</h3><ul>${li(r.do)}</ul>
-    <h3>Don't</h3><p>${esc(l.dont[0])}</p>
-    <h3>If it goes wrong</h3><p>${esc(r.mishap)}</p>
+    <div class="top"><span class="tier" style="color:${r.color}">&#9670; ${r.name.toUpperCase()}</span><button class="small" id="copy">Copy</button></div>
+    <h2>${esc(f.title)}</h2>
+    <p class="tag">${esc(f.desc)}</p>
+    <div class="meta"><span>${esc(f.place)}</span><span>${r.level} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(f.time)}</span></div>
+    <h3>Your larp</h3><p>${esc(larpLine(f))}</p>
+    <h3>Cheat sheet (from the article)</h3><ul>${f.facts.map(s => `<li>${esc(s)}</li>`).join("")}</ul>
+    <h3>Don't</h3><p>${esc(f.dont)}</p>
+    <h3>If it goes wrong</h3><p>${esc(f.mishap)}</p>
+    ${f.url ? `<h3>Read more</h3><p><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.url)}</a></p>` : ""}
   </article>`;
-  history.unshift(l.name);
-  hist.innerHTML = history.length > 1 ? "Earlier: " + history.slice(1, 6).map(n => `<b>${esc(n)}</b>`).join(", ") : "";
+  document.getElementById("copy").addEventListener("click", e => {
+    navigator.clipboard.writeText(asText(f)).then(() => { e.target.textContent = "Copied"; });
+  });
 }
 
-go.addEventListener("click", () => {
-  go.disabled = true; out.innerHTML = "";
-  const lines = pickN(SEARCH_LINES, 3); let i = 0;
-  status.textContent = lines[i];
-  const t = setInterval(() => {
-    if (++i < lines.length) { status.textContent = lines[i]; return; }
-    clearInterval(t);
-    status.textContent = "found one.";
-    render(roll());
+async function search() {
+  if (go.disabled) return;
+  go.disabled = true;
+  status.textContent = "searching Wikipedia...";
+  try {
+    const f = await fetchLarp(n => { status.textContent = `searching Wikipedia... checked ${n} random articles`; });
+    status.textContent = f.rarity === f.rolled
+      ? `found one after checking ${f.checked} articles.`
+      : `rolled ${f.rolled.name} but the best of ${f.checked} articles was ${f.rarity.name}.`;
+    history.unshift({ title: f.title, rarity: f.rarity.name });
+    history = history.slice(0, 50);
+    try { localStorage.setItem("larper-history", JSON.stringify(history)); } catch {}
+    render(f);
+    renderHistory(1);
     go.textContent = "Search again";
+  } catch (e) {
+    // fetch() rejects with a TypeError when the network is down or the request is blocked.
+    status.textContent = e instanceof TypeError ? `network error: ${e.message}` : e.message;
+  } finally {
     go.disabled = false;
-  }, 450);
+  }
+}
+
+go.addEventListener("click", search);
+document.addEventListener("keydown", e => {
+  // Space/Enter on the button already fire a click; only handle the shortcut elsewhere.
+  if ((e.key === " " || e.key === "Enter") && e.target === document.body) { e.preventDefault(); search(); }
 });
 </script>
 </body>
