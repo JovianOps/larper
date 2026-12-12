@@ -53,11 +53,11 @@
 const API = "https://en.wikipedia.org/w/api.php";
 const PAGE_PARAMS = { action:"query", format:"json", origin:"*", prop:"extracts|description|info|categories", exintro:"1", explaintext:"1", exlimit:"max", inprop:"url", clshow:"!hidden", cllimit:"max" };
 const RANDOM_PARAMS = { generator:"random", grnnamespace:"0", grnlimit:"20" };
-const SOURCES = [
-  { name:"Anything", categories:[] },
-  { name:"2025–26 memes", categories:["Category:Internet memes introduced in 2025","Category:Internet memes introduced in 2026"] },
-];
-// Recent memes can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+const SOURCES = [{ name:"Anything", recent:false }, { name:"Last year & this year", recent:true }];
+// Per-year Wikipedia categories that make up the recent source.
+const RECENT_CATEGORIES = ["Internet memes introduced in {y}", "{y} in Internet culture", "{y} YouTube videos"];
+const recentCategories = year => [year - 1, year].flatMap(y => RECENT_CATEGORIES.map(c => "Category:" + c.replace("{y}", y)));
+// Recent pages can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
 const TRAGEDY_WORDS = ["deaths","killing","murder","shooting","massacre","terroris","attack","disaster","accident","crash","suicide","assassinat","victim","bombing","genocide","warfare","invasion"];
 const isTragedy = cats => cats.some(c => {
   c = c.toLowerCase().replace("star wars", "");
@@ -150,8 +150,9 @@ async function categoryTitles(categories) {
 
 async function fetchLarp(mode, source, onChecked) {
   const rolled = rollRarity();
-  const recent = source.categories.length > 0;
-  const titles = shuffle(await categoryTitles(source.categories));
+  const recent = source.recent;
+  // A page can sit in several of the categories.
+  const titles = shuffle([...new Set(await categoryTitles(recent ? recentCategories(new Date().getUTCFullYear()) : []))]);
   let best = null, batches = 0, checked = 0;
   search: while (batches < MAX_BATCHES) {
     let params = { ...PAGE_PARAMS, ...RANDOM_PARAMS };

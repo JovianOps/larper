@@ -52,16 +52,42 @@ const ROLES: &[&str] = &[
     "a returning veteran of",
     "a rival of anyone who loves",
 ];
-/// Where articles come from. No categories means random articles from all of Wikipedia.
+/// Where articles come from: random articles from all of Wikipedia, or recent internet culture.
 struct Source {
     name: &'static str,
-    categories: &'static [&'static str],
+    recent: bool,
 }
 const SOURCES: &[Source] = &[
-    Source { name: "Anything", categories: &[] },
-    Source { name: "2025–26 memes", categories: &["Category:Internet memes introduced in 2025", "Category:Internet memes introduced in 2026"] },
+    Source { name: "Anything", recent: false },
+    Source { name: "Last year & this year", recent: true },
 ];
-/// Recent memes can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+/// Per-year Wikipedia categories that make up the recent source.
+const RECENT_CATEGORIES: &[&str] = &["Internet memes introduced in {y}", "{y} in Internet culture", "{y} YouTube videos"];
+
+/// The current year in UTC, from the system clock.
+fn current_year() -> i64 {
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) as i64;
+    year_from_days(days)
+}
+
+/// Gregorian year of a day counted from 1970-01-01 (Howard Hinnant's civil_from_days).
+fn year_from_days(days: i64) -> i64 {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_from_march = (5 * doy + 2) / 153;
+    yoe + era * 400 + i64::from(month_from_march >= 10)
+}
+
+fn recent_categories(year: i64) -> Vec<String> {
+    [year - 1, year]
+        .iter()
+        .flat_map(|y| RECENT_CATEGORIES.iter().map(move |c| format!("Category:{}", c.replace("{y}", &y.to_string()))))
+        .collect()
+}
+/// Recent pages can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
 const TRAGEDY_WORDS: &[&str] = &["deaths", "killing", "murder", "shooting", "massacre", "terroris", "attack", "disaster", "accident", "crash", "suicide", "assassinat", "victim", "bombing", "genocide", "warfare", "invasion"];
 
 /// Where the larp happens. Everything except the article and the role depends on it.
@@ -255,10 +281,10 @@ fn call(agent: &ureq::Agent, params: &[(&str, &str)]) -> Result<Value, String> {
     Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into())
 }
 
-fn category_titles(agent: &ureq::Agent, categories: &[&str]) -> Result<Vec<String>, String> {
+fn category_titles(agent: &ureq::Agent, categories: &[String]) -> Result<Vec<String>, String> {
     let mut titles = Vec::new();
-    for &cat in categories {
-        let params = [("action", "query"), ("format", "json"), ("list", "categorymembers"), ("cmtitle", cat), ("cmnamespace", "0"), ("cmtype", "page"), ("cmlimit", "max")];
+    for cat in categories {
+        let params = [("action", "query"), ("format", "json"), ("list", "categorymembers"), ("cmtitle", cat.as_str()), ("cmnamespace", "0"), ("cmtype", "page"), ("cmlimit", "max")];
         let v = call(agent, &params)?;
         titles.extend(v["query"]["categorymembers"].as_array().into_iter().flatten().filter_map(|m| m["title"].as_str().map(String::from)));
     }
@@ -267,8 +293,12 @@ fn category_titles(agent: &ureq::Agent, categories: &[&str]) -> Result<Vec<Strin
 
 fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &AtomicUsize) -> Result<Found, String> {
     let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
-    let recent = !source.categories.is_empty();
-    let mut titles = category_titles(agent, source.categories)?;
+    let recent = source.recent;
+    let categories = if recent { recent_categories(current_year()) } else { Vec::new() };
+    let mut titles = category_titles(agent, &categories)?;
+    // A page can sit in several of the categories.
+    titles.sort();
+    titles.dedup();
     titles.shuffle(&mut rng());
     let mut best: Option<Candidate> = None;
     let mut batches = 0;
@@ -600,6 +630,16 @@ mod tests {
             };
             assert!(f.larp().starts_with(&format!("{} {}", m.verb, ROLES[0])));
         }
+    }
+
+    #[test]
+    fn finds_the_year_from_days() {
+        assert_eq!(year_from_days(0), 1970);
+        assert_eq!(year_from_days(20_453), 2025); // 2025-12-31
+        assert_eq!(year_from_days(20_454), 2026); // 2026-01-01
+        assert_eq!(year_from_days(-1), 1969);
+        assert_eq!(recent_categories(2026)[0], "Category:Internet memes introduced in 2025");
+        assert_eq!(recent_categories(2026).len(), 2 * RECENT_CATEGORIES.len());
     }
 
     #[test]
