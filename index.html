@@ -16,6 +16,8 @@
   button.small { font-size:.8rem; padding:4px 12px; background:transparent; color:var(--dim); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:wait; }
   button:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+  #modes { display:flex; gap:8px; align-items:center; margin-bottom:12px; color:var(--dim); }
+  #modes button[aria-pressed="true"] { background:var(--accent); color:#1a0e07; border-color:var(--accent); }
   #status { color:var(--dim); font-family:ui-monospace,monospace; font-size:.9rem; min-height:1.5em; margin:16px 0 4px; }
   #odds { font-size:.8rem; margin-bottom:16px; display:flex; gap:10px; flex-wrap:wrap; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
@@ -38,6 +40,7 @@
 <main>
   <h1>lar<span>per</span></h1>
   <p class="sub">Pulls random Wikipedia articles and turns one into a larp. No AI.</p>
+  <div id="modes" role="group" aria-label="Where to larp"><span>Larp</span></div>
   <button id="go">Search for something to larp</button>
   <div id="status" role="status" aria-live="polite"></div>
   <div id="odds"></div>
@@ -56,10 +59,18 @@ const RARITIES = [
   { name:"Legendary", weight:2, color:"#ffb020", min:1000, facts:8, level:"Unhinged", stars:5 },
 ];
 const ROLES = ["a lifelong expert on","an obsessive amateur historian of","a tour guide for","a skeptic who has spent years debunking","someone who claims a personal connection to","a fan who has read everything about","a returning veteran of","a rival of anyone who loves"];
-const PLACES = ["at a coffee shop","at a family dinner","on a long train ride","at a house party","in a waiting room","at a hardware store","at a wedding","on a video call","in a group chat","at the gym","at a library","while queueing for anything"];
-const TIMES = ["10 minutes","30 minutes","one hour","a whole afternoon","one evening","until someone notices"];
-const DONTS = ["Never admit you read it on Wikipedia.","Never say \"I just looked this up\".","Never check your phone mid-sentence.","Never correct someone who is more wrong than you.","Never use the word \"basically\".","Never break character to laugh at your own fact."];
-const MISHAPS = ["Someone asks a follow-up question. Answer slowly, then change the subject to weather.","A real expert shows up. Say you \"prefer not to compare notes\".","You laugh by accident. Cover it by clearing your throat gravely.","Someone asks for proof. Say it is in the other coat.","You forget the details. Pretend you did not hear the question.","A child sees through you instantly. Offer them a small mint and move on."];
+const MODES = [
+  { name:"Real life", verb:"Be",
+    places:["at a coffee shop","at a family dinner","on a long train ride","at a house party","in a waiting room","at a hardware store","at a wedding","on a video call","at the gym","at a library","while queueing for anything"],
+    times:["10 minutes","30 minutes","one hour","a whole afternoon","one evening","until someone notices"],
+    donts:["Never admit you read it on Wikipedia.","Never say \"I just looked this up\".","Never check your phone mid-sentence.","Never correct someone who is more wrong than you.","Never use the word \"basically\".","Never break character to laugh at your own fact."],
+    mishaps:["Someone asks a follow-up question. Answer slowly, then change the subject to weather.","A real expert shows up. Say you \"prefer not to compare notes\".","You laugh by accident. Cover it by clearing your throat gravely.","Someone asks for proof. Say it is in the other coat.","You forget the details. Pretend you did not hear the question.","A child sees through you instantly. Offer them a small mint and move on."] },
+  { name:"Social media", verb:"Post as",
+    places:["on X","in a Reddit thread","in your Instagram stories","in a Discord server","in TikTok comments","on LinkedIn","under a YouTube video","in the family group chat","on Threads","in a Facebook group"],
+    times:["one post","a five-post thread","24 hours","a whole week","every reply today","until someone fact-checks you"],
+    donts:["Never link the Wikipedia article.","Never delete a post. Edit it to add \"EDIT: thanks for the support\".","Never reply within the first hour.","Never use more than one emoji per post.","Never admit you just looked this up.","Never answer a direct message about it."],
+    mishaps:["Someone replies \"source?\". Post a blurry photo and say \"trust me\".","A real expert quotes you. Reply \"interesting take\" and go quiet.","You get ratioed. Double down with a longer thread.","Someone finds the Wikipedia article. Claim you edited it.","A friend comments \"since when??\". Ignore them completely.","The post goes viral. Pin it and never explain."] },
+];
 const ABBREVIATIONS = new Set(["mr","mrs","ms","dr","st","jr","sr","prof","mt","ft","vs","etc","inc","ltd","co","no","gen","col","lt","sgt","rev","fr","approx","ca","c"]);
 
 const pick = a => a[Math.floor(Math.random() * a.length)];
@@ -101,7 +112,7 @@ const isJunk = (title, desc, extract) => !desc || desc.includes("disambiguation"
 
 const tierFor = (len, rolled) => [...RARITIES].reverse().find(r => r.min <= rolled.min && r.min <= len);
 
-async function fetchLarp(onChecked) {
+async function fetchLarp(mode, onChecked) {
   const rolled = rollRarity();
   let best = null, rateLimited = 0, batches = 0, checked = 0;
   search: while (batches < MAX_BATCHES) {
@@ -131,10 +142,10 @@ async function fetchLarp(onChecked) {
   const rarity = tierFor(best.len, rolled);
   if (!rarity) throw new Error(`rolled ${rolled.name} but every article was too short. Try again.`);
   return { ...best, rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
-           role: pick(ROLES), place: pick(PLACES), time: pick(TIMES), dont: pick(DONTS), mishap: pick(MISHAPS) };
+           mode, role: pick(ROLES), place: pick(mode.places), time: pick(mode.times), dont: pick(mode.donts), mishap: pick(mode.mishaps) };
 }
 
-const larpLine = f => `Be ${f.role} ${f.title} ${f.place}, for ${f.time}. Commit at ${f.rarity.level.toLowerCase()} intensity.`;
+const larpLine = f => `${f.mode.verb} ${f.role} ${f.title} ${f.place}, for ${f.time}. Commit at ${f.rarity.level.toLowerCase()} intensity.`;
 const asText = f => `[${f.rarity.name}] ${f.title} (${f.desc})\n\n${larpLine(f)}\n\nCheat sheet:\n${f.facts.map(s => `- ${s}`).join("\n")}\n\nDon't: ${f.dont}\nIf it goes wrong: ${f.mishap}\n\n${f.url}\n`;
 
 const go = document.getElementById("go"), out = document.getElementById("out"),
@@ -148,6 +159,20 @@ function renderHistory(skip) {
   const earlier = history.slice(skip, skip + 5);
   hist.innerHTML = earlier.length ? "Earlier: " + earlier.map(h => `<b>${esc(h.title)}</b> (${esc(h.rarity)})`).join(", ") : "";
 }
+let mode = 0;
+try { mode = Math.max(0, MODES.findIndex(m => m.name === localStorage.getItem("larper-mode"))); } catch {}
+const modeButtons = MODES.map((m, i) => {
+  const b = document.createElement("button");
+  b.className = "small"; b.textContent = m.name;
+  b.addEventListener("click", () => {
+    mode = i;
+    try { localStorage.setItem("larper-mode", m.name); } catch {}
+    modeButtons.forEach((x, j) => x.setAttribute("aria-pressed", j === mode));
+  });
+  document.getElementById("modes").append(b);
+  return b;
+});
+modeButtons.forEach((x, j) => x.setAttribute("aria-pressed", j === mode));
 if (history.length) go.textContent = "Search again";
 renderHistory(0);
 
@@ -157,7 +182,7 @@ function render(f) {
     <div class="top"><span class="tier" style="color:${r.color}">&#9670; ${r.name.toUpperCase()}</span><button class="small" id="copy">Copy</button></div>
     <h2>${esc(f.title)}</h2>
     <p class="tag">${esc(f.desc)}</p>
-    <div class="meta"><span>${esc(f.place)}</span><span>${r.level} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(f.time)}</span></div>
+    <div class="meta"><span>${f.mode.name}</span><span>${esc(f.place)}</span><span>${r.level} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(f.time)}</span></div>
     <h3>Your larp</h3><p>${esc(larpLine(f))}</p>
     <h3>Cheat sheet (from the article)</h3><ul>${f.facts.map(s => `<li>${esc(s)}</li>`).join("")}</ul>
     <h3>Don't</h3><p>${esc(f.dont)}</p>
@@ -174,7 +199,7 @@ async function search() {
   go.disabled = true;
   status.textContent = "searching Wikipedia...";
   try {
-    const f = await fetchLarp(n => { status.textContent = `searching Wikipedia... checked ${n} random articles`; });
+    const f = await fetchLarp(MODES[mode], n => { status.textContent = `searching Wikipedia... checked ${n} random articles`; });
     status.textContent = f.rarity === f.rolled
       ? `found one after checking ${f.checked} articles.`
       : `rolled ${f.rolled.name} but the best of ${f.checked} articles was ${f.rarity.name}.`;

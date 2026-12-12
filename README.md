@@ -28,6 +28,7 @@ There is also a web version in `index.html` that runs in any browser with the sa
 
 ## Use
 
+- Pick **Real life** or **Social media** above the search button. Social media larps happen in a post, thread, or comment section, with their own places, durations, rules, and mishaps. Your choice is remembered.
 - Space or Enter searches again.
 - **Copy** puts the whole larp on the clipboard as text.
 - Your last 50 finds are remembered between runs.

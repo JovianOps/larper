@@ -14,6 +14,7 @@ const API_URL: &str = "https://en.wikipedia.org/w/api.php?action=query&format=js
 const USER_AGENT: &str = concat!("larper/", env!("CARGO_PKG_VERSION"), " (https://github.com/jovianops/larper)");
 const MAX_BATCHES: usize = 4;
 const HISTORY_KEY: &str = "history";
+const MODE_KEY: &str = "mode";
 const HISTORY_KEEP: usize = 50;
 
 /// Rarity is rolled first. Rarer tiers only accept longer articles (more to larp with),
@@ -45,23 +46,60 @@ const ROLES: &[&str] = &[
     "a returning veteran of",
     "a rival of anyone who loves",
 ];
-const PLACES: &[&str] = &["at a coffee shop", "at a family dinner", "on a long train ride", "at a house party", "in a waiting room", "at a hardware store", "at a wedding", "on a video call", "in a group chat", "at the gym", "at a library", "while queueing for anything"];
-const TIMES: &[&str] = &["10 minutes", "30 minutes", "one hour", "a whole afternoon", "one evening", "until someone notices"];
-const DONTS: &[&str] = &[
-    "Never admit you read it on Wikipedia.",
-    "Never say \"I just looked this up\".",
-    "Never check your phone mid-sentence.",
-    "Never correct someone who is more wrong than you.",
-    "Never use the word \"basically\".",
-    "Never break character to laugh at your own fact.",
-];
-const MISHAPS: &[&str] = &[
-    "Someone asks a follow-up question. Answer slowly, then change the subject to weather.",
-    "A real expert shows up. Say you \"prefer not to compare notes\".",
-    "You laugh by accident. Cover it by clearing your throat gravely.",
-    "Someone asks for proof. Say it is in the other coat.",
-    "You forget the details. Pretend you did not hear the question.",
-    "A child sees through you instantly. Offer them a small mint and move on.",
+/// Where the larp happens. Everything except the article and the role depends on it.
+struct Mode {
+    name: &'static str,
+    verb: &'static str,
+    places: &'static [&'static str],
+    times: &'static [&'static str],
+    donts: &'static [&'static str],
+    mishaps: &'static [&'static str],
+}
+const MODES: &[Mode] = &[
+    Mode {
+        name: "Real life",
+        verb: "Be",
+        places: &["at a coffee shop", "at a family dinner", "on a long train ride", "at a house party", "in a waiting room", "at a hardware store", "at a wedding", "on a video call", "at the gym", "at a library", "while queueing for anything"],
+        times: &["10 minutes", "30 minutes", "one hour", "a whole afternoon", "one evening", "until someone notices"],
+        donts: &[
+            "Never admit you read it on Wikipedia.",
+            "Never say \"I just looked this up\".",
+            "Never check your phone mid-sentence.",
+            "Never correct someone who is more wrong than you.",
+            "Never use the word \"basically\".",
+            "Never break character to laugh at your own fact.",
+        ],
+        mishaps: &[
+            "Someone asks a follow-up question. Answer slowly, then change the subject to weather.",
+            "A real expert shows up. Say you \"prefer not to compare notes\".",
+            "You laugh by accident. Cover it by clearing your throat gravely.",
+            "Someone asks for proof. Say it is in the other coat.",
+            "You forget the details. Pretend you did not hear the question.",
+            "A child sees through you instantly. Offer them a small mint and move on.",
+        ],
+    },
+    Mode {
+        name: "Social media",
+        verb: "Post as",
+        places: &["on X", "in a Reddit thread", "in your Instagram stories", "in a Discord server", "in TikTok comments", "on LinkedIn", "under a YouTube video", "in the family group chat", "on Threads", "in a Facebook group"],
+        times: &["one post", "a five-post thread", "24 hours", "a whole week", "every reply today", "until someone fact-checks you"],
+        donts: &[
+            "Never link the Wikipedia article.",
+            "Never delete a post. Edit it to add \"EDIT: thanks for the support\".",
+            "Never reply within the first hour.",
+            "Never use more than one emoji per post.",
+            "Never admit you just looked this up.",
+            "Never answer a direct message about it.",
+        ],
+        mishaps: &[
+            "Someone replies \"source?\". Post a blurry photo and say \"trust me\".",
+            "A real expert quotes you. Reply \"interesting take\" and go quiet.",
+            "You get ratioed. Double down with a longer thread.",
+            "Someone finds the Wikipedia article. Claim you edited it.",
+            "A friend comments \"since when??\". Ignore them completely.",
+            "The post goes viral. Pin it and never explain.",
+        ],
+    },
 ];
 /// Words that end with a dot without ending the sentence ("St. Louis", "Mr. Smith").
 const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "mt", "ft", "vs", "etc", "inc", "ltd", "co", "no", "gen", "col", "lt", "sgt", "rev", "fr", "approx", "ca", "c"];
@@ -76,6 +114,7 @@ struct Found {
     url: String,
     role: &'static str,
     place: &'static str,
+    mode: &'static Mode,
     rarity: &'static Rarity,
     rolled: &'static Rarity,
     time: &'static str,
@@ -85,7 +124,7 @@ struct Found {
 
 impl Found {
     fn larp(&self) -> String {
-        format!("Be {} {} {}, for {}. Commit at {} intensity.", self.role, self.title, self.place, self.time, self.rarity.level.to_lowercase())
+        format!("{} {} {} {}, for {}. Commit at {} intensity.", self.mode.verb, self.role, self.title, self.place, self.time, self.rarity.level.to_lowercase())
     }
 
     fn as_text(&self) -> String {
@@ -162,7 +201,7 @@ struct Candidate {
     url: String,
 }
 
-fn fetch(agent: &ureq::Agent, checked: &AtomicUsize) -> Result<Found, String> {
+fn fetch(agent: &ureq::Agent, mode: &'static Mode, checked: &AtomicUsize) -> Result<Found, String> {
     let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
     let mut best: Option<Candidate> = None;
     let mut rate_limited = 0;
@@ -228,12 +267,13 @@ fn fetch(agent: &ureq::Agent, checked: &AtomicUsize) -> Result<Found, String> {
         desc: b.desc,
         url: b.url,
         role: ROLES.choose(&mut r).unwrap(),
-        place: PLACES.choose(&mut r).unwrap(),
+        place: mode.places.choose(&mut r).unwrap(),
+        mode,
         rarity,
         rolled,
-        time: TIMES.choose(&mut r).unwrap(),
-        dont: DONTS.choose(&mut r).unwrap(),
-        mishap: MISHAPS.choose(&mut r).unwrap(),
+        time: mode.times.choose(&mut r).unwrap(),
+        dont: mode.donts.choose(&mut r).unwrap(),
+        mishap: mode.mishaps.choose(&mut r).unwrap(),
     })
 }
 
@@ -247,6 +287,7 @@ enum State {
 struct App {
     state: State,
     agent: ureq::Agent,
+    mode: usize,
     checked: Arc<AtomicUsize>,
     history: Vec<(String, &'static str)>,
 }
@@ -268,7 +309,11 @@ impl App {
             .http_status_as_error(false)
             .build()
             .into();
-        App { state: State::Idle, agent, checked: Arc::new(AtomicUsize::new(0)), history }
+        let mode = storage
+            .and_then(|s| s.get_string(MODE_KEY))
+            .and_then(|m| MODES.iter().position(|x| x.name == m))
+            .unwrap_or(0);
+        App { state: State::Idle, agent, mode, checked: Arc::new(AtomicUsize::new(0)), history }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -276,9 +321,10 @@ impl App {
         let checked = Arc::new(AtomicUsize::new(0));
         self.checked = checked.clone();
         let agent = self.agent.clone();
+        let mode = &MODES[self.mode];
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(fetch(&agent, &checked));
+            let _ = tx.send(fetch(&agent, mode, &checked));
             ctx.request_repaint();
         });
         self.state = State::Searching(rx);
@@ -289,6 +335,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let lines: Vec<String> = self.history.iter().take(HISTORY_KEEP).map(|(t, r)| format!("{r}\t{t}")).collect();
         storage.set_string(HISTORY_KEY, lines.join("\n"));
+        storage.set_string(MODE_KEY, MODES[self.mode].name.to_string());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -316,6 +363,13 @@ impl eframe::App for App {
                 ui.add_space(12.0);
 
                 let busy = matches!(self.state, State::Searching(_));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Larp").color(DIM));
+                    for (i, m) in MODES.iter().enumerate() {
+                        ui.selectable_value(&mut self.mode, i, m.name);
+                    }
+                });
+                ui.add_space(6.0);
                 let label = if self.history.is_empty() { "Search for something to larp" } else { "Search again" };
                 let btn = egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(0.0, 36.0));
                 let clicked = ui.add_enabled(!busy, btn).on_hover_text("Space or Enter").clicked();
@@ -360,7 +414,7 @@ impl eframe::App for App {
                         ui.heading(&f.title);
                         ui.label(RichText::new(&f.desc).strong().color(ACCENT));
                         ui.add_space(6.0);
-                        ui.label(RichText::new(format!("{}  ·  {} {}{}  ·  {}", f.place, f.rarity.level, "●".repeat(f.rarity.stars), "○".repeat(5 - f.rarity.stars), f.time)).color(DIM));
+                        ui.label(RichText::new(format!("{}  ·  {}  ·  {} {}{}  ·  {}", f.mode.name, f.place, f.rarity.level, "●".repeat(f.rarity.stars), "○".repeat(5 - f.rarity.stars), f.time)).color(DIM));
                         section(ui, "Your larp");
                         ui.label(f.larp());
                         section(ui, "Cheat sheet (from the article)");
@@ -461,9 +515,22 @@ mod tests {
     #[ignore]
     fn live_fetch_finds_an_article() {
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let f = fetch(&agent, &AtomicUsize::new(0)).expect("fetch failed");
+        let f = fetch(&agent, &MODES[1], &AtomicUsize::new(0)).expect("fetch failed");
         assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"));
         assert!(f.rarity.min_extract <= f.rolled.min_extract);
+    }
+
+    #[test]
+    fn every_mode_can_roll_and_names_its_verb() {
+        for m in MODES {
+            assert!(!m.places.is_empty() && !m.times.is_empty() && !m.donts.is_empty() && !m.mishaps.is_empty(), "{}", m.name);
+            let f = Found {
+                title: "Brie".into(), desc: "cheese".into(), facts: vec![], url: String::new(),
+                role: ROLES[0], place: m.places[0], mode: m, rarity: &RARITIES[0], rolled: &RARITIES[0],
+                time: m.times[0], dont: m.donts[0], mishap: m.mishaps[0],
+            };
+            assert!(f.larp().starts_with(&format!("{} {}", m.verb, ROLES[0])));
+        }
     }
 
     #[test]
