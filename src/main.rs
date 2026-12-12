@@ -2,15 +2,15 @@
 
 use eframe::egui::{self, Color32, RichText};
 use rand::rng;
-use rand::seq::IndexedRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
-const RANDOM_URL: &str = "https://en.wikipedia.org/api/rest_v1/page/random/summary";
-const MAX_TRIES: usize = 80;
+const API_URL: &str = "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=random&grnnamespace=0&grnlimit=20&prop=extracts%7Cdescription%7Cinfo&exintro=1&explaintext=1&exlimit=max&inprop=url";
+const MAX_BATCHES: usize = 6;
 
 /// Rarity is rolled first. Rarer tiers only accept longer articles (more to larp with),
 /// so they cost more searches to find, show more facts, and demand a harder performance.
@@ -83,45 +83,70 @@ fn first_sentences(text: &str, n: usize) -> Vec<String> {
 
 fn fetch(checked: &AtomicUsize) -> Result<Found, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
         .build()
         .into();
     let rarity = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
-    for _ in 0..MAX_TRIES {
-        let v: Value = agent
-            .get(RANDOM_URL)
+    let mut rate_limited = 0;
+    let mut batches = 0;
+    while batches < MAX_BATCHES {
+        let resp = agent
+            .get(API_URL)
             .header("User-Agent", "larper/0.1")
             .call()
-            .map_err(|e| format!("network error: {e}"))?
-            .body_mut()
-            .read_json()
-            .map_err(|e| format!("bad response: {e}"))?;
-        checked.fetch_add(1, Ordering::Relaxed);
-
-        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        let (title, desc, extract) = (s("title"), s("description"), s("extract"));
-        let junk = s("type") != "standard"
-            || desc.is_empty()
-            || extract.chars().count() <  rarity.min_extract
-            || title.starts_with("List of")
-            || title.starts_with("Lists of");
-        if junk {
+            .map_err(|e| format!("network error: {e}"))?;
+        if resp.status().as_u16() == 429 {
+            rate_limited += 1;
+            if rate_limited > 3 {
+                return Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into());
+            }
+            let wait = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            std::thread::sleep(Duration::from_secs(wait));
             continue;
         }
-        let url = v["content_urls"]["desktop"]["page"].as_str().unwrap_or("").to_string();
-        let mut r = rng();
-        return Ok(Found {
-            title,
-            desc,
-            facts: first_sentences(&extract, rarity.facts),
-            url,
-            role: ROLES.choose(&mut r).unwrap(),
-            place: PLACES.choose(&mut r).unwrap(),
-            rarity,
-            time: TIMES.choose(&mut r).unwrap(),
-        });
+        if !resp.status().is_success() {
+            return Err(format!("network error: http status {}", resp.status().as_u16()));
+        }
+        let v: Value = resp.into_body().read_json().map_err(|e| format!("bad response: {e}"))?;
+        batches += 1;
+
+        let mut pages: Vec<&Value> = v["query"]["pages"].as_object().map(|m| m.values().collect()).unwrap_or_default();
+        pages.shuffle(&mut rng());
+        checked.fetch_add(pages.len(), Ordering::Relaxed);
+        for page in pages {
+            let s = |k: &str| page[k].as_str().unwrap_or("").to_string();
+            let (title, desc) = (s("title"), s("description"));
+            let extract = s("extract").split_whitespace().collect::<Vec<_>>().join(" ");
+            let junk = desc.is_empty()
+                || desc.contains("disambiguation")
+                || extract.chars().count() < rarity.min_extract
+                || title.starts_with("List of")
+                || title.starts_with("Lists of");
+            if junk {
+                continue;
+            }
+            let mut r = rng();
+            return Ok(Found {
+                title,
+                desc,
+                facts: first_sentences(&extract, rarity.facts),
+                url: s("fullurl"),
+                role: ROLES.choose(&mut r).unwrap(),
+                place: PLACES.choose(&mut r).unwrap(),
+                rarity,
+                time: TIMES.choose(&mut r).unwrap(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
-    Err(format!("rolled {} but checked {MAX_TRIES} articles without a match. Try again.", rarity.name))
+    Err(format!("rolled {} but nothing matched in {MAX_BATCHES} batches. Try again.", rarity.name))
 }
 
 enum State {
