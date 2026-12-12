@@ -164,6 +164,8 @@ struct Found {
     time: &'static str,
     dont: &'static str,
     mishap: &'static str,
+    /// The recent category the article was picked from, if any.
+    from: Option<String>,
 }
 
 impl Found {
@@ -281,12 +283,14 @@ fn call(agent: &ureq::Agent, params: &[(&str, &str)]) -> Result<Value, String> {
     Err("Wikipedia is rate limiting this IP. Wait a minute and try again.".into())
 }
 
-fn category_titles(agent: &ureq::Agent, categories: &[String]) -> Result<Vec<String>, String> {
+/// Every article in `categories`, paired with the category name it came from (without "Category:").
+fn category_titles(agent: &ureq::Agent, categories: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut titles = Vec::new();
     for cat in categories {
         let params = [("action", "query"), ("format", "json"), ("list", "categorymembers"), ("cmtitle", cat.as_str()), ("cmnamespace", "0"), ("cmtype", "page"), ("cmlimit", "max")];
         let v = call(agent, &params)?;
-        titles.extend(v["query"]["categorymembers"].as_array().into_iter().flatten().filter_map(|m| m["title"].as_str().map(String::from)));
+        let label = cat.trim_start_matches("Category:");
+        titles.extend(v["query"]["categorymembers"].as_array().into_iter().flatten().filter_map(|m| Some((m["title"].as_str()?.to_string(), label.to_string()))));
     }
     Ok(titles)
 }
@@ -298,7 +302,7 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
     let mut titles = category_titles(agent, &categories)?;
     // A page can sit in several of the categories.
     titles.sort();
-    titles.dedup();
+    titles.dedup_by(|a, b| a.0 == b.0);
     titles.shuffle(&mut rng());
     let mut best: Option<Candidate> = None;
     let mut batches = 0;
@@ -307,7 +311,7 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
         let mut params = PAGE_PARAMS.to_vec();
         if recent {
             let Some(chunk) = titles.chunks(20).nth(batches) else { break };
-            joined = chunk.join("|");
+            joined = chunk.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("|");
             params.push(("titles", &joined));
         } else {
             params.extend_from_slice(RANDOM_PARAMS);
@@ -345,7 +349,9 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
     let rarity = tier_for(b.extract.chars().count(), rolled)
         .ok_or_else(|| format!("rolled {} but every article was too short. Try again.", rolled.name))?;
     let mut r = rng();
+    let from = titles.iter().find(|(t, _)| *t == b.title).map(|(_, c)| c.clone());
     Ok(Found {
+        from,
         facts: first_sentences(&b.extract, rarity.facts),
         title: b.title,
         desc: b.desc,
@@ -510,6 +516,9 @@ impl eframe::App for App {
                         });
                         ui.heading(&f.title);
                         ui.label(RichText::new(&f.desc).strong().color(ACCENT));
+                        if let Some(c) = &f.from {
+                            ui.label(RichText::new(format!("Picked from Wikipedia's \"{c}\"")).small().color(DIM));
+                        }
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("{}  ·  {}  ·  {} {}{}  ·  {}", f.mode.name, f.place, f.rarity.level, "●".repeat(f.rarity.stars), "○".repeat(5 - f.rarity.stars), f.time)).color(DIM));
                         section(ui, "Your larp");
@@ -616,6 +625,7 @@ mod tests {
             let f = fetch(&agent, &MODES[1], source, &AtomicUsize::new(0)).expect(source.name);
             assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"), "{}", source.name);
             assert!(f.rarity.min_extract <= f.rolled.min_extract);
+            assert_eq!(f.from.is_some(), source.recent, "{}", source.name);
         }
     }
 
@@ -626,7 +636,7 @@ mod tests {
             let f = Found {
                 title: "Brie".into(), desc: "cheese".into(), facts: vec![], url: String::new(),
                 role: ROLES[0], place: m.places[0], mode: m, rarity: &RARITIES[0], rolled: &RARITIES[0],
-                time: m.times[0], dont: m.donts[0], mishap: m.mishaps[0],
+                time: m.times[0], dont: m.donts[0], mishap: m.mishaps[0], from: None,
             };
             assert!(f.larp().starts_with(&format!("{} {}", m.verb, ROLES[0])));
         }

@@ -25,6 +25,7 @@
   .tier { font-weight:700; letter-spacing:.05em; }
   .card h2 { margin:4px 0; font-size:1.6rem; }
   .tag { color:var(--accent); font-weight:600; margin:0 0 16px; }
+  .from { color:var(--dim); font-size:.85rem; margin:-12px 0 16px; }
   .meta { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
   .meta span { border:1px solid var(--line); border-radius:99px; padding:2px 12px; font-size:.85rem; color:var(--dim); }
   h3 { margin:20px 0 6px; font-size:.8rem; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
@@ -139,11 +140,12 @@ async function call(params) {
   throw new Error("Wikipedia is rate limiting you. Wait a minute and try again.");
 }
 
+// Every article in `categories`, mapped to the category name it came from. A page in several keeps the first.
 async function categoryTitles(categories) {
-  const titles = [];
+  const titles = new Map();
   for (const cmtitle of categories) {
     const v = await call({ action:"query", format:"json", origin:"*", list:"categorymembers", cmtitle, cmnamespace:"0", cmtype:"page", cmlimit:"max" });
-    titles.push(...(v.query?.categorymembers ?? []).map(m => m.title));
+    for (const m of v.query?.categorymembers ?? []) if (!titles.has(m.title)) titles.set(m.title, cmtitle.replace(/^Category:/, ""));
   }
   return titles;
 }
@@ -151,8 +153,8 @@ async function categoryTitles(categories) {
 async function fetchLarp(mode, source, onChecked) {
   const rolled = rollRarity();
   const recent = source.recent;
-  // A page can sit in several of the categories.
-  const titles = shuffle([...new Set(await categoryTitles(recent ? recentCategories(new Date().getUTCFullYear()) : []))]);
+  const from = await categoryTitles(recent ? recentCategories(new Date().getUTCFullYear()) : []);
+  const titles = shuffle([...from.keys()]);
   let best = null, batches = 0, checked = 0;
   search: while (batches < MAX_BATCHES) {
     let params = { ...PAGE_PARAMS, ...RANDOM_PARAMS };
@@ -180,7 +182,7 @@ async function fetchLarp(mode, source, onChecked) {
   if (!best) throw new Error(`nothing usable in ${batches} batches of articles. Try again.`);
   const rarity = tierFor(best.len, rolled);
   if (!rarity) throw new Error(`rolled ${rolled.name} but every article was too short. Try again.`);
-  return { ...best, rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
+  return { ...best, from: from.get(best.title), rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
            mode, role: pick(ROLES), place: pick(mode.places), time: pick(mode.times), dont: pick(mode.donts), mishap: pick(mode.mishaps) };
 }
 
@@ -227,6 +229,7 @@ function render(f) {
     <div class="top"><span class="tier" style="color:${r.color}">&#9670; ${r.name.toUpperCase()}</span><button class="small" id="copy">Copy</button></div>
     <h2>${esc(f.title)}</h2>
     <p class="tag">${esc(f.desc)}</p>
+    ${f.from ? `<p class="from">Picked from Wikipedia's "${esc(f.from)}"</p>` : ""}
     <div class="meta"><span>${f.mode.name}</span><span>${esc(f.place)}</span><span>${r.level} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(f.time)}</span></div>
     <h3>Your larp</h3><p>${esc(larpLine(f))}</p>
     <h3>Cheat sheet (from the article)</h3><ul>${f.facts.map(s => `<li>${esc(s)}</li>`).join("")}</ul>
