@@ -40,7 +40,7 @@
 <body>
 <main>
   <h1>lar<span>per</span></h1>
-  <p class="sub">Pulls Wikipedia articles and turns one into a larp. No AI.</p>
+  <p class="sub">Pulls articles from Wikipedia and trending news and turns one into a larp. No AI.</p>
   <div id="modes" class="toggle" role="group" aria-label="Where to larp"><span>Larp</span></div>
   <div id="sources" class="toggle" role="group" aria-label="Where articles come from"><span>From</span></div>
   <button id="go">Search for something to larp</button>
@@ -54,15 +54,19 @@
 const API = "https://en.wikipedia.org/w/api.php";
 const PAGE_PARAMS = { action:"query", format:"json", origin:"*", prop:"extracts|description|info|categories", exintro:"1", explaintext:"1", exlimit:"max", inprop:"url", clshow:"!hidden", cllimit:"max" };
 const RANDOM_PARAMS = { generator:"random", grnnamespace:"0", grnlimit:"20" };
-const SOURCES = [{ name:"Anything", recent:false }, { name:"Last year & this year", recent:true }];
+const TRENDS_URL = "https://mastodon.social/api/v1/trends/links";
+// random: all of Wikipedia. recent: Wikipedia's internet culture categories for last year and this year. trending: links shared most on Mastodon now.
+const SOURCES = [{ name:"Anything", kind:"random" }, { name:"Last year & this year", kind:"recent" }, { name:"Trending now", kind:"trending" }];
 // Per-year Wikipedia categories that make up the recent source.
 const RECENT_CATEGORIES = ["Internet memes introduced in {y}", "{y} in Internet culture", "{y} YouTube videos"];
 const recentCategories = year => [year - 1, year].flatMap(y => RECENT_CATEGORIES.map(c => "Category:" + c.replace("{y}", y)));
-// Recent pages can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
-const TRAGEDY_WORDS = ["deaths","killing","murder","shooting","massacre","terroris","attack","disaster","accident","crash","suicide","assassinat","victim","bombing","genocide","warfare","invasion"];
+// Recent pages and news can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+const TRAGEDY_WORDS = ["deaths","killing","murder","shooting","massacre","terroris","attack","disaster","accident","crash","suicide","assassinat","victim","bombing","genocide","warfare","invasion","abuse","funeral","obituar"];
+// Matched only as whole words, so "studies" and "deadline" pass.
+const TRAGEDY_WHOLE_WORDS = ["war","wars","dies","died","dead","killed","kills","shot"];
 const isTragedy = cats => cats.some(c => {
   c = c.toLowerCase().replace("star wars", "");
-  return TRAGEDY_WORDS.some(w => c.includes(w)) || c.split(/[^\p{L}\p{N}]+/u).some(w => w === "war" || w === "wars");
+  return TRAGEDY_WORDS.some(w => c.includes(w)) || c.split(/[^\p{L}\p{N}]+/u).some(w => TRAGEDY_WHOLE_WORDS.includes(w));
 });
 const MAX_BATCHES = 4;
 const RARITIES = [
@@ -77,13 +81,13 @@ const MODES = [
   { name:"Real life", verb:"Be",
     places:["at a coffee shop","at a family dinner","on a long train ride","at a house party","in a waiting room","at a hardware store","at a wedding","on a video call","at the gym","at a library","while queueing for anything"],
     times:["10 minutes","30 minutes","one hour","a whole afternoon","one evening","until someone notices"],
-    donts:["Never admit you read it on Wikipedia.","Never say \"I just looked this up\".","Never check your phone mid-sentence.","Never correct someone who is more wrong than you.","Never use the word \"basically\".","Never break character to laugh at your own fact."],
+    donts:["Never admit where you read it.","Never say \"I just looked this up\".","Never check your phone mid-sentence.","Never correct someone who is more wrong than you.","Never use the word \"basically\".","Never break character to laugh at your own fact."],
     mishaps:["Someone asks a follow-up question. Answer slowly, then change the subject to weather.","A real expert shows up. Say you \"prefer not to compare notes\".","You laugh by accident. Cover it by clearing your throat gravely.","Someone asks for proof. Say it is in the other coat.","You forget the details. Pretend you did not hear the question.","A child sees through you instantly. Offer them a small mint and move on."] },
   { name:"Social media", verb:"Post as",
     places:["on X","in a Reddit thread","in your Instagram stories","in a Discord server","in TikTok comments","on LinkedIn","under a YouTube video","in the family group chat","on Threads","in a Facebook group"],
     times:["one post","a five-post thread","24 hours","a whole week","every reply today","until someone fact-checks you"],
-    donts:["Never link the Wikipedia article.","Never delete a post. Edit it to add \"EDIT: thanks for the support\".","Never reply within the first hour.","Never use more than one emoji per post.","Never admit you just looked this up.","Never answer a direct message about it."],
-    mishaps:["Someone replies \"source?\". Post a blurry photo and say \"trust me\".","A real expert quotes you. Reply \"interesting take\" and go quiet.","You get ratioed. Double down with a longer thread.","Someone finds the Wikipedia article. Claim you edited it.","A friend comments \"since when??\". Ignore them completely.","The post goes viral. Pin it and never explain."] },
+    donts:["Never link your source.","Never delete a post. Edit it to add \"EDIT: thanks for the support\".","Never reply within the first hour.","Never use more than one emoji per post.","Never admit you just looked this up.","Never answer a direct message about it."],
+    mishaps:["Someone replies \"source?\". Post a blurry photo and say \"trust me\".","A real expert quotes you. Reply \"interesting take\" and go quiet.","You get ratioed. Double down with a longer thread.","Someone finds the article you read. Claim you were interviewed for it.","A friend comments \"since when??\". Ignore them completely.","The post goes viral. Pin it and never explain."] },
 ];
 const ABBREVIATIONS = new Set(["mr","mrs","ms","dr","st","jr","sr","prof","mt","ft","vs","etc","inc","ltd","co","no","gen","col","lt","sgt","rev","fr","approx","ca","c"]);
 
@@ -127,9 +131,9 @@ const isJunk = (title, desc, extract) => !desc || desc.includes("disambiguation"
 const tierFor = (len, rolled) => [...RARITIES].reverse().find(r => r.min <= rolled.min && r.min <= len);
 
 // One API call. Waits out HTTP 429 a few times before giving up.
-async function call(params) {
+async function call(params, url = API) {
   for (let i = 0; i < 4; i++) {
-    const resp = await fetch(`${API}?${new URLSearchParams(params)}`);
+    const resp = await fetch(`${url}?${new URLSearchParams(params)}`);
     if (resp.status === 429) {
       await sleep(Math.min(8, Math.max(1, parseInt(resp.headers.get("retry-after")) || 2)) * 1000);
       continue;
@@ -152,7 +156,8 @@ async function categoryTitles(categories) {
 
 async function fetchLarp(mode, source, onChecked) {
   const rolled = rollRarity();
-  const recent = source.recent;
+  if (source.kind === "trending") return fetchTrending(mode, rolled, onChecked);
+  const recent = source.kind === "recent";
   const from = await categoryTitles(recent ? recentCategories(new Date().getUTCFullYear()) : []);
   const titles = shuffle([...from.keys()]);
   let best = null, batches = 0, checked = 0;
@@ -182,9 +187,26 @@ async function fetchLarp(mode, source, onChecked) {
   if (!best) throw new Error(`nothing usable in ${batches} batches of articles. Try again.`);
   const rarity = tierFor(best.len, rolled);
   if (!rarity) throw new Error(`rolled ${rolled.name} but every article was too short. Try again.`);
-  return { ...best, from: from.get(best.title), rarity, rolled, checked, facts: firstSentences(best.extract, rarity.facts),
-           mode, role: pick(ROLES), place: pick(mode.places), time: pick(mode.times), dont: pick(mode.donts), mishap: pick(mode.mishaps) };
+  const label = from.get(best.title);
+  return finish(best, rarity, rolled, mode, checked, label && `Picked from Wikipedia's "${label}"`);
 }
+
+async function fetchTrending(mode, rolled, onChecked) {
+  const links = await call({ limit: "20" }, TRENDS_URL);
+  onChecked(links.length);
+  const clean = x => (x ?? "").split(/\s+/).filter(Boolean).join(" ");
+  const usable = links.map(l => ({ title: clean(l.title), extract: clean(l.description), provider: clean(l.provider_name), url: l.url ?? "" }))
+    .filter(l => l.title && l.extract && !isTragedy([l.title, l.extract]));
+  if (!usable.length) throw new Error("nothing trending right now passed the filter. Try again.");
+  const b = pick(usable);
+  b.desc = b.provider ? `via ${b.provider}` : "A trending link";
+  b.len = [...b.extract].length;
+  // News blurbs are short and rarely reach the rolled tier; settle for Common instead of failing.
+  return finish(b, tierFor(b.len, rolled) ?? RARITIES[0], rolled, mode, links.length, "Trending on Mastodon right now");
+}
+
+const finish = (b, rarity, rolled, mode, checked, from) => ({ ...b, from, rarity, rolled, checked, facts: firstSentences(b.extract, rarity.facts),
+  mode, role: pick(ROLES), place: pick(mode.places), time: pick(mode.times), dont: pick(mode.donts), mishap: pick(mode.mishaps) });
 
 const larpLine = f => `${f.mode.verb} ${f.role} ${f.title} ${f.place}, for ${f.time}. Commit at ${f.rarity.level.toLowerCase()} intensity.`;
 const asText = f => `[${f.rarity.name}] ${f.title} (${f.desc})\n\n${larpLine(f)}\n\nCheat sheet:\n${f.facts.map(s => `- ${s}`).join("\n")}\n\nDon't: ${f.dont}\nIf it goes wrong: ${f.mishap}\n\n${f.url}\n`;
@@ -229,10 +251,10 @@ function render(f) {
     <div class="top"><span class="tier" style="color:${r.color}">&#9670; ${r.name.toUpperCase()}</span><button class="small" id="copy">Copy</button></div>
     <h2>${esc(f.title)}</h2>
     <p class="tag">${esc(f.desc)}</p>
-    ${f.from ? `<p class="from">Picked from Wikipedia's "${esc(f.from)}"</p>` : ""}
+    ${f.from ? `<p class="from">${esc(f.from)}</p>` : ""}
     <div class="meta"><span>${f.mode.name}</span><span>${esc(f.place)}</span><span>${r.level} ${"●".repeat(r.stars)}${"○".repeat(5 - r.stars)}</span><span>${esc(f.time)}</span></div>
     <h3>Your larp</h3><p>${esc(larpLine(f))}</p>
-    <h3>Cheat sheet (from the article)</h3><ul>${f.facts.map(s => `<li>${esc(s)}</li>`).join("")}</ul>
+    <h3>Cheat sheet (from the source)</h3><ul>${f.facts.map(s => `<li>${esc(s)}</li>`).join("")}</ul>
     <h3>Don't</h3><p>${esc(f.dont)}</p>
     <h3>If it goes wrong</h3><p>${esc(f.mishap)}</p>
     ${f.url ? `<h3>Read more</h3><p><a href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.url)}</a></p>` : ""}

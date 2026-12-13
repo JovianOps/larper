@@ -1,12 +1,12 @@
 # larper
 
-Larper finds something for you to larp. Press a button and it pulls random Wikipedia articles, picks one, and turns it into a role to play. There is no AI. The cheat sheet is copied from the article itself, and the rest is rolled from small hand-written lists.
+Larper finds something for you to larp. Press a button and it pulls articles from Wikipedia or trending news, picks one, and turns it into a role to play. There is no AI. The cheat sheet is copied from the article itself, and the rest is rolled from small hand-written lists.
 
 ## How it works
 
 1. A rarity tier is rolled: Common 50%, Uncommon 28%, Rare 14%, Epic 6%, Legendary 2%.
-2. One request to the Wikipedia API returns 20 articles with their intro text and short description. With **From: Anything** they are random articles from all of Wikipedia. With **From: Last year & this year** they come from Wikipedia's "Internet memes introduced in *year*", "*year* in Internet culture", and "*year* YouTube videos" categories for the current and previous year, worked out from your clock.
-3. Lists, disambiguation pages, and articles without a description are skipped. In the recent source, pages Wikipedia files under deaths, killings, attacks, disasters, wars, and similar tragedies are skipped too: larping those would mean faking a link to real victims. The first article long enough for the rolled tier wins. Up to 4 batches are tried.
+2. One request to the Wikipedia API returns 20 articles with their intro text and short description. With **From: Anything** they are random articles from all of Wikipedia. With **From: Last year & this year** they come from Wikipedia's "Internet memes introduced in *year*", "*year* in Internet culture", and "*year* YouTube videos" categories for the current and previous year, worked out from your clock. With **From: Trending now** it takes one of the 20 links most shared on Mastodon (mastodon.social) right now; those blurbs are short, so they usually land as Common.
+3. Lists, disambiguation pages, and articles without a description are skipped. In the recent source, pages Wikipedia files under deaths, killings, attacks, disasters, wars, and similar tragedies are skipped too, and in the trending source so are headlines and blurbs that use those words: larping those would mean faking a link to real victims. The first article long enough for the rolled tier wins. Up to 4 batches are tried.
 4. If no article is long enough, the longest one found is used and the tier drops to the one it qualifies for. The status line says so.
 5. The result shows a role, a place, a duration, an intensity, the first few sentences of the article as a cheat sheet, a rule not to break, what to do if it goes wrong, and a link to read more.
 
@@ -29,7 +29,7 @@ There is also a web version in `index.html` that runs in any browser with the sa
 ## Use
 
 - Pick **Real life** or **Social media** above the search button. Social media larps happen in a post, thread, or comment section, with their own places, durations, rules, and mishaps. Your choice is remembered.
-- Pick **Anything** or **Last year & this year** to choose where articles come from. This choice is remembered too.
+- Pick **Anything**, **Last year & this year**, or **Trending now** to choose where articles come from. This choice is remembered too.
 - Space or Enter searches again.
 - **Copy** puts the whole larp on the clipboard as text.
 - Your last 50 finds are remembered between runs.

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const API: &str = "https://en.wikipedia.org/w/api.php";
+const TRENDS_URL: &str = "https://mastodon.social/api/v1/trends/links";
 const PAGE_PARAMS: &[(&str, &str)] = &[
     ("action", "query"), ("format", "json"), ("prop", "extracts|description|info|categories"),
     ("exintro", "1"), ("explaintext", "1"), ("exlimit", "max"), ("inprop", "url"), ("clshow", "!hidden"), ("cllimit", "max"),
@@ -52,14 +53,24 @@ const ROLES: &[&str] = &[
     "a returning veteran of",
     "a rival of anyone who loves",
 ];
-/// Where articles come from: random articles from all of Wikipedia, or recent internet culture.
+/// Where articles come from.
+#[derive(PartialEq)]
+enum Kind {
+    /// Random articles from all of Wikipedia.
+    Random,
+    /// Wikipedia's internet culture categories for last year and this year.
+    Recent,
+    /// Links being shared most on Mastodon right now.
+    Trending,
+}
 struct Source {
     name: &'static str,
-    recent: bool,
+    kind: Kind,
 }
 const SOURCES: &[Source] = &[
-    Source { name: "Anything", recent: false },
-    Source { name: "Last year & this year", recent: true },
+    Source { name: "Anything", kind: Kind::Random },
+    Source { name: "Last year & this year", kind: Kind::Recent },
+    Source { name: "Trending now", kind: Kind::Trending },
 ];
 /// Per-year Wikipedia categories that make up the recent source.
 const RECENT_CATEGORIES: &[&str] = &["Internet memes introduced in {y}", "{y} in Internet culture", "{y} YouTube videos"];
@@ -87,8 +98,11 @@ fn recent_categories(year: i64) -> Vec<String> {
         .flat_map(|y| RECENT_CATEGORIES.iter().map(move |c| format!("Category:{}", c.replace("{y}", &y.to_string()))))
         .collect()
 }
-/// Recent pages can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
-const TRAGEDY_WORDS: &[&str] = &["deaths", "killing", "murder", "shooting", "massacre", "terroris", "attack", "disaster", "accident", "crash", "suicide", "assassinat", "victim", "bombing", "genocide", "warfare", "invasion"];
+/// Recent pages and news can be about real deaths and attacks. Larping those means faking a link to real victims, so skip them.
+/// Matched anywhere in a word.
+const TRAGEDY_WORDS: &[&str] = &["deaths", "killing", "murder", "shooting", "massacre", "terroris", "attack", "disaster", "accident", "crash", "suicide", "assassinat", "victim", "bombing", "genocide", "warfare", "invasion", "abuse", "funeral", "obituar"];
+/// Matched only as whole words, so "studies" and "deadline" pass.
+const TRAGEDY_WHOLE_WORDS: &[&str] = &["war", "wars", "dies", "died", "dead", "killed", "kills", "shot"];
 
 /// Where the larp happens. Everything except the article and the role depends on it.
 struct Mode {
@@ -106,7 +120,7 @@ const MODES: &[Mode] = &[
         places: &["at a coffee shop", "at a family dinner", "on a long train ride", "at a house party", "in a waiting room", "at a hardware store", "at a wedding", "on a video call", "at the gym", "at a library", "while queueing for anything"],
         times: &["10 minutes", "30 minutes", "one hour", "a whole afternoon", "one evening", "until someone notices"],
         donts: &[
-            "Never admit you read it on Wikipedia.",
+            "Never admit where you read it.",
             "Never say \"I just looked this up\".",
             "Never check your phone mid-sentence.",
             "Never correct someone who is more wrong than you.",
@@ -128,7 +142,7 @@ const MODES: &[Mode] = &[
         places: &["on X", "in a Reddit thread", "in your Instagram stories", "in a Discord server", "in TikTok comments", "on LinkedIn", "under a YouTube video", "in the family group chat", "on Threads", "in a Facebook group"],
         times: &["one post", "a five-post thread", "24 hours", "a whole week", "every reply today", "until someone fact-checks you"],
         donts: &[
-            "Never link the Wikipedia article.",
+            "Never link your source.",
             "Never delete a post. Edit it to add \"EDIT: thanks for the support\".",
             "Never reply within the first hour.",
             "Never use more than one emoji per post.",
@@ -139,7 +153,7 @@ const MODES: &[Mode] = &[
             "Someone replies \"source?\". Post a blurry photo and say \"trust me\".",
             "A real expert quotes you. Reply \"interesting take\" and go quiet.",
             "You get ratioed. Double down with a longer thread.",
-            "Someone finds the Wikipedia article. Claim you edited it.",
+            "Someone finds the article you read. Claim you were interviewed for it.",
             "A friend comments \"since when??\". Ignore them completely.",
             "The post goes viral. Pin it and never explain.",
         ],
@@ -164,7 +178,7 @@ struct Found {
     time: &'static str,
     dont: &'static str,
     mishap: &'static str,
-    /// The recent category the article was picked from, if any.
+    /// Where the article came from, when it is not a random Wikipedia article.
     from: Option<String>,
 }
 
@@ -240,11 +254,11 @@ fn tier_for(len: usize, rolled: &Rarity) -> Option<&'static Rarity> {
     RARITIES.iter().rev().find(|r| r.min_extract <= rolled.min_extract && r.min_extract <= len)
 }
 
-fn is_tragedy(categories: &[&str]) -> bool {
-    categories.iter().any(|c| {
+/// True if any of `texts` (category names, or a headline and its blurb) is about a tragedy.
+fn is_tragedy(texts: &[&str]) -> bool {
+    texts.iter().any(|c| {
         let c = c.to_lowercase().replace("star wars", "");
-        // "war" only as a whole word, so "award" and "Warner" pass.
-        TRAGEDY_WORDS.iter().any(|w| c.contains(w)) || c.split(|x: char| !x.is_alphanumeric()).any(|w| w == "war" || w == "wars")
+        TRAGEDY_WORDS.iter().any(|w| c.contains(w)) || c.split(|x: char| !x.is_alphanumeric()).any(|w| TRAGEDY_WHOLE_WORDS.contains(&w))
     })
 }
 
@@ -256,10 +270,10 @@ struct Candidate {
 }
 
 /// One API call. Waits out HTTP 429 a few times before giving up.
-fn call(agent: &ureq::Agent, params: &[(&str, &str)]) -> Result<Value, String> {
+fn call(agent: &ureq::Agent, url: &str, params: &[(&str, &str)]) -> Result<Value, String> {
     for _ in 0..4 {
         let resp = agent
-            .get(API)
+            .get(url)
             .header("User-Agent", USER_AGENT)
             .query_pairs(params.iter().copied())
             .call()
@@ -288,7 +302,7 @@ fn category_titles(agent: &ureq::Agent, categories: &[String]) -> Result<Vec<(St
     let mut titles = Vec::new();
     for cat in categories {
         let params = [("action", "query"), ("format", "json"), ("list", "categorymembers"), ("cmtitle", cat.as_str()), ("cmnamespace", "0"), ("cmtype", "page"), ("cmlimit", "max")];
-        let v = call(agent, &params)?;
+        let v = call(agent, API, &params)?;
         let label = cat.trim_start_matches("Category:");
         titles.extend(v["query"]["categorymembers"].as_array().into_iter().flatten().filter_map(|m| Some((m["title"].as_str()?.to_string(), label.to_string()))));
     }
@@ -297,7 +311,10 @@ fn category_titles(agent: &ureq::Agent, categories: &[String]) -> Result<Vec<(St
 
 fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &AtomicUsize) -> Result<Found, String> {
     let rolled = RARITIES.choose_weighted(&mut rng(), |r| r.weight).unwrap();
-    let recent = source.recent;
+    if source.kind == Kind::Trending {
+        return fetch_trending(agent, mode, rolled, checked);
+    }
+    let recent = source.kind == Kind::Recent;
     let categories = if recent { recent_categories(current_year()) } else { Vec::new() };
     let mut titles = category_titles(agent, &categories)?;
     // A page can sit in several of the categories.
@@ -316,7 +333,7 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
         } else {
             params.extend_from_slice(RANDOM_PARAMS);
         }
-        let v = match call(agent, &params) {
+        let v = match call(agent, API, &params) {
             Ok(v) => v,
             Err(_) if best.is_some() => break,
             Err(e) => return Err(e),
@@ -348,9 +365,36 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
     let b = best.ok_or_else(|| format!("nothing usable in {batches} batches of articles. Try again."))?;
     let rarity = tier_for(b.extract.chars().count(), rolled)
         .ok_or_else(|| format!("rolled {} but every article was too short. Try again.", rolled.name))?;
+    let from = titles.iter().find(|(t, _)| *t == b.title).map(|(_, c)| format!("Picked from Wikipedia's \"{c}\""));
+    Ok(finish(b, rarity, rolled, mode, from))
+}
+
+fn fetch_trending(agent: &ureq::Agent, mode: &'static Mode, rolled: &'static Rarity, checked: &AtomicUsize) -> Result<Found, String> {
+    let v = call(agent, TRENDS_URL, &[("limit", "20")])?;
+    let links = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    checked.fetch_add(links.len(), Ordering::Relaxed);
+    let mut usable: Vec<Candidate> = links
+        .iter()
+        .filter_map(|l| {
+            let s = |k: &str| l[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+            let (title, extract, provider) = (s("title"), s("description"), s("provider_name"));
+            if title.is_empty() || extract.is_empty() || is_tragedy(&[&title, &extract]) {
+                return None;
+            }
+            let desc = if provider.is_empty() { "A trending link".to_string() } else { format!("via {provider}") };
+            Some(Candidate { title, desc, extract, url: s("url") })
+        })
+        .collect();
+    usable.shuffle(&mut rng());
+    let b = usable.pop().ok_or("nothing trending right now passed the filter. Try again.")?;
+    // News blurbs are short and rarely reach the rolled tier; settle for Common instead of failing.
+    let rarity = tier_for(b.extract.chars().count(), rolled).unwrap_or(&RARITIES[0]);
+    Ok(finish(b, rarity, rolled, mode, Some("Trending on Mastodon right now".into())))
+}
+
+fn finish(b: Candidate, rarity: &'static Rarity, rolled: &'static Rarity, mode: &'static Mode, from: Option<String>) -> Found {
     let mut r = rng();
-    let from = titles.iter().find(|(t, _)| *t == b.title).map(|(_, c)| c.clone());
-    Ok(Found {
+    Found {
         from,
         facts: first_sentences(&b.extract, rarity.facts),
         title: b.title,
@@ -364,7 +408,7 @@ fn fetch(agent: &ureq::Agent, mode: &'static Mode, source: &Source, checked: &At
         time: mode.times.choose(&mut r).unwrap(),
         dont: mode.donts.choose(&mut r).unwrap(),
         mishap: mode.mishaps.choose(&mut r).unwrap(),
-    })
+    }
 }
 
 enum State {
@@ -456,7 +500,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("lar").size(32.0).strong());
                     ui.label(RichText::new("per").size(32.0).strong().color(ACCENT));
                 });
-                ui.label(RichText::new("Pulls Wikipedia articles and turns one into a larp. No AI.").color(DIM));
+                ui.label(RichText::new("Pulls articles from Wikipedia and trending news and turns one into a larp. No AI.").color(DIM));
                 ui.add_space(12.0);
 
                 let busy = matches!(self.state, State::Searching(_));
@@ -517,13 +561,13 @@ impl eframe::App for App {
                         ui.heading(&f.title);
                         ui.label(RichText::new(&f.desc).strong().color(ACCENT));
                         if let Some(c) = &f.from {
-                            ui.label(RichText::new(format!("Picked from Wikipedia's \"{c}\"")).small().color(DIM));
+                            ui.label(RichText::new(c).small().color(DIM));
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("{}  ·  {}  ·  {} {}{}  ·  {}", f.mode.name, f.place, f.rarity.level, "●".repeat(f.rarity.stars), "○".repeat(5 - f.rarity.stars), f.time)).color(DIM));
                         section(ui, "Your larp");
                         ui.label(f.larp());
-                        section(ui, "Cheat sheet (from the article)");
+                        section(ui, "Cheat sheet (from the source)");
                         for s in &f.facts {
                             ui.label(format!("•  {s}"));
                         }
@@ -625,7 +669,7 @@ mod tests {
             let f = fetch(&agent, &MODES[1], source, &AtomicUsize::new(0)).expect(source.name);
             assert!(!f.title.is_empty() && !f.facts.is_empty() && f.url.starts_with("https://"), "{}", source.name);
             assert!(f.rarity.min_extract <= f.rolled.min_extract);
-            assert_eq!(f.from.is_some(), source.recent, "{}", source.name);
+            assert_eq!(f.from.is_some(), source.kind != Kind::Random, "{}", source.name);
         }
     }
 
@@ -658,6 +702,8 @@ mod tests {
         assert!(is_tragedy(&["Category:Internet memes introduced in 2025", "Category:2025 deaths"]));
         assert!(!is_tragedy(&["Category:Internet memes introduced in 2025", "Category:Viral videos", "Category:Award winners", "Category:Warner Bros. films", "Category:Star Wars concepts"]));
         assert!(is_tragedy(&["Category:Memes related to the Russo-Ukrainian war"]));
+        assert!(is_tragedy(&["Al Leong, martial artist in 'Die Hard', dies at 74", "He was a stuntman."]));
+        assert!(!is_tragedy(&["New studies of bee bodies", "The deadline moved."]));
     }
 
     #[test]
